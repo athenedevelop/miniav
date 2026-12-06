@@ -1,0 +1,50 @@
+CC ?= cc
+OBJ := build/obj
+CF := -std=c99 -O3 -Wall -Wextra -Iinclude -Iplayer
+DEPFLAGS := -MMD -MP
+CONFIG := build/.host-config
+
+.PHONY: all FORCE
+all:
+
+build:
+	mkdir -p $@
+
+$(OBJ):
+	mkdir -p $@
+
+$(CONFIG): FORCE | build
+	@printf '%s\n' '$(CC) $(CF)' > $@.tmp
+	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm $@.tmp; fi
+
+$(OBJ)/%.o: src/%.c $(CONFIG) | $(OBJ)
+	$(CC) $(CF) $(DEPFLAGS) -c $< -o $@
+
+$(OBJ)/netio.o: player/netio.c $(CONFIG) | $(OBJ)
+	$(CC) $(CF) $(DEPFLAGS) -c $< -o $@
+
+ifneq ($(wildcard src/maac.c),)
+all: build/maac_to_pcm
+build/maac_to_pcm: tools/maac_to_pcm.c $(OBJ)/maac.o | build
+	$(CC) $(CF) $< $(OBJ)/maac.o -lm -o $@
+endif
+
+ifneq ($(wildcard src/mmp4.c),)
+all: build/mmp4_demux
+build/mmp4_demux: tools/mmp4_demux.c $(OBJ)/mmp4.o $(OBJ)/netio.o | build
+	$(CC) $(CF) $< $(OBJ)/mmp4.o $(OBJ)/netio.o -o $@
+endif
+
+ifneq ($(wildcard src/m264.c),)
+all: build/m264_to_yuv build/mp4_to_raw build/m264play
+build/m264_to_yuv: tools/m264_to_yuv.c $(OBJ)/m264.o $(OBJ)/cabac.o $(OBJ)/cabac_tables.o | build
+	$(CC) $(CF) $< $(OBJ)/m264.o $(OBJ)/cabac.o $(OBJ)/cabac_tables.o -o $@
+
+build/mp4_to_raw: tools/mp4_to_raw.c $(OBJ)/mmp4.o $(OBJ)/m264.o $(OBJ)/cabac.o $(OBJ)/cabac_tables.o $(OBJ)/maac.o $(OBJ)/netio.o | build
+	$(CC) $(CF) $< $(OBJ)/mmp4.o $(OBJ)/m264.o $(OBJ)/cabac.o $(OBJ)/cabac_tables.o $(OBJ)/maac.o $(OBJ)/netio.o -lm -o $@
+
+build/m264play: player/player.c $(OBJ)/mmp4.o $(OBJ)/m264.o $(OBJ)/cabac.o $(OBJ)/cabac_tables.o $(OBJ)/maac.o $(OBJ)/netio.o | build
+	$(CC) $(CF) $< $(OBJ)/mmp4.o $(OBJ)/m264.o $(OBJ)/cabac.o $(OBJ)/cabac_tables.o $(OBJ)/maac.o $(OBJ)/netio.o -lm -ldl -pthread -o $@
+endif
+
+-include $(wildcard $(OBJ)/*.d)
