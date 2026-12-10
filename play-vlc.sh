@@ -31,6 +31,12 @@ if [[ ! "$width" =~ ^[0-9]+$ || ! "$height" =~ ^[0-9]+$ ||
     exit 1
 fi
 
+vlc_fps=$(awk -v f="$fps" 'BEGIN {
+    n = int(f * 1001 + 0.5)
+    if (n % 1000 == 0 && n / 1001 - f < 1e-6 && f - n / 1001 < 1e-6) { printf "%d/1001", n; exit }
+    printf "%d/1000", int(f * 1000 + 0.5)
+}')
+
 tmp=$(mktemp -d)
 audio_pipe=$tmp/audio.pcm
 if ((sample_rate > 0 && channels > 0)); then
@@ -51,7 +57,7 @@ vlc_args=(
     --demux=rawvid
     "--rawvid-width=$width"
     "--rawvid-height=$height"
-    "--rawvid-fps=$fps"
+    "--rawvid-fps=$vlc_fps"
     --rawvid-chroma=I420
 )
 if ((sample_rate > 0 && channels > 0)); then

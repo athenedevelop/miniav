@@ -52,6 +52,8 @@ typedef struct {
 
 typedef struct {
     m264_frame frame;
+    uint8_t *tex[3];
+    unsigned tex_w[3], tex_h[3];
     uint8_t *storage;
     size_t bytes;
     size_t allocated;
@@ -71,6 +73,7 @@ typedef struct {
     int done;
     int failed;
     volatile int stop;
+    volatile int playing;
 } video_queue;
 
 typedef struct {
@@ -88,10 +91,7 @@ static float output_aspect;
 static int output_aspect_fallback;
 static uint8_t *framebuffers[2];
 static unsigned front_buffer;
-static uint16_t *rgb_texture;
-static unsigned rgb_texture_width;
-static unsigned rgb_texture_height;
-static size_t rgb_texture_size;
+static int gx_tev_mode = -1;
 static void *gx_fifo;
 static audio_state audio;
 static video_queue video_frames;
@@ -154,14 +154,13 @@ typedef struct {
 static debug_snapshot debug_totals;
 #else
 #define debug_add(metric, value) ((void)sizeof(value))
-#define debug_overlay(frame) ((void)0)
+#define debug_overlay(slot) ((void)0)
 #define debug_record_sync(start, target) ((void)0)
 #endif
 
 static void audio_pump(void);
 static void *audio_worker(void *arg);
 #ifdef WII_DEBUG
-static size_t rgb_texture_offset(unsigned width, unsigned x, unsigned y);
 
 static void debug_add(debug_metric metric, uint64_t value)
 {
@@ -206,9 +205,10 @@ static unsigned debug_limit(uint64_t value)
     return value > 999999 ? 999999 : (unsigned)value;
 }
 
-static void debug_draw_line(unsigned row, unsigned frame_width, unsigned frame_height,
-                            const char *line)
+static void debug_draw_line(const video_frame_slot *slot, unsigned row, const char *line)
 {
+    unsigned frame_width = (unsigned)slot->frame.width;
+    unsigned frame_height = (unsigned)slot->frame.height;
     const ConsoleFont *font = &consoleGetDefault()->font;
     unsigned columns = frame_width / 8;
     size_t length = strlen(line);
@@ -231,11 +231,13 @@ static void debug_draw_line(unsigned row, unsigned frame_width, unsigned frame_h
             {
                 unsigned pixel_x;
                 uint8_t bits = glyph[y];
-                for (pixel_x = 0; pixel_x < 8; pixel_x++) {
-                    size_t offset = rgb_texture_offset(
-                        rgb_texture_width, x * 8 + pixel_x, pixel_y);
-                    rgb_texture[offset] =
-                        bits & (0x80 >> pixel_x) ? 0xffff : 0x0000;
+                uint8_t *dst = slot->tex[0] + yuv_i8_offset(slot->tex_w[0], x * 8, pixel_y);
+                for (pixel_x = 0; pixel_x < 8; pixel_x++)
+                    dst[pixel_x] = bits & (0x80 >> pixel_x) ? 235 : 16;
+                if (!(pixel_y & 1)) {
+                    size_t c = yuv_i8_offset(slot->tex_w[1], x * 4, pixel_y >> 1);
+                    memset(slot->tex[1] + c, 128, 4);
+                    memset(slot->tex[2] + c, 128, 4);
                 }
             }
         }
@@ -257,8 +259,9 @@ static void debug_record_sync(uint64_t start, uint64_t target_us)
     LWP_MutexUnlock(debug_mutex);
 }
 
-static void debug_overlay(const m264_frame *frame)
+static void debug_overlay(const video_frame_slot *slot)
 {
+    const m264_frame *frame = &slot->frame;
     debug_snapshot stats;
     uint64_t now = gettime(), elapsed_us;
     size_t queue_count = 0, queue_bytes = 0;
@@ -312,7 +315,7 @@ static void debug_overlay(const m264_frame *frame)
     bottleneck = "H264 decode";
     if (convert_ms > bottleneck_ms) {
         bottleneck_ms = convert_ms;
-        bottleneck = "YUV -> RGB";
+        bottleneck = "YUV -> GX tiles";
     }
     if (gx_ms > bottleneck_ms) {
         bottleneck_ms = gx_ms;
@@ -322,37 +325,45 @@ static void debug_overlay(const m264_frame *frame)
         bottleneck = "video decode (queue starved)";
     }
     snprintf(line, sizeof line, "miniav debug: full decode; late display drop >100ms");
-    debug_draw_line(0, (unsigned)frame->width, (unsigned)frame->height, line);
+    debug_draw_line(slot, 0, line);
     fps_x10 = debug_fps_x10;
     snprintf(line, sizeof line, "FPS %u.%u/%u.%u | dec %u shown %u drop %u",
              fps_x10 / 10, fps_x10 % 10, debug_target_fps_x10 / 10,
              debug_target_fps_x10 % 10, decoded_frames, displayed_frames,
              dropped_frames);
-    debug_draw_line(1, (unsigned)frame->width, (unsigned)frame->height, line);
+    debug_draw_line(slot, 1, line);
     snprintf(line, sizeof line, "H264 %u.%u ms/frame | calls %u | late %u",
              decode_ms / 10, decode_ms % 10, decode_calls, late_frames);
-    debug_draw_line(2, (unsigned)frame->width, (unsigned)frame->height, line);
-    snprintf(line, sizeof line, "RGB %u.%u | GX %u.%u | overlay %u.%u | VSync %u.%u ms",
+    debug_draw_line(slot, 2, line);
+    snprintf(line, sizeof line, "Tile %u.%u | GX %u.%u | overlay %u.%u | VSync %u.%u ms",
              convert_ms / 10, convert_ms % 10, gx_ms / 10, gx_ms % 10,
              overlay_ms / 10, overlay_ms % 10, vsync_ms / 10, vsync_ms % 10);
-    debug_draw_line(3, (unsigned)frame->width, (unsigned)frame->height, line);
+    debug_draw_line(slot, 3, line);
     snprintf(line, sizeof line, "Queue %u/%u %uKiB | blocked %ums | empty %ums",
              (unsigned)queue_count, VIDEO_QUEUE_CAPACITY,
              (unsigned)(queue_bytes / 1024), queue_wait_ms, starve_ms);
-    debug_draw_line(4, (unsigned)frame->width, (unsigned)frame->height, line);
+    debug_draw_line(slot, 4, line);
     snprintf(line, sizeof line, "AAC %u.%u ms/call (%u) | A/V +%ums max +%ums",
              audio_ms / 10, audio_ms % 10, audio_calls, current_lag_ms, max_lag_ms);
-    debug_draw_line(5, (unsigned)frame->width, (unsigned)frame->height, line);
+    debug_draw_line(slot, 5, line);
     snprintf(line, sizeof line, "Frame %ux%u | output %ux%u logical %ux%u",
              (unsigned)frame->width, (unsigned)frame->height,
              video_mode->fbWidth, video_mode->efbHeight,
              (unsigned)(video_mode->efbHeight * output_aspect),
              video_mode->efbHeight);
-    debug_draw_line(6, (unsigned)frame->width, (unsigned)frame->height, line);
+    debug_draw_line(slot, 6, line);
     snprintf(line, sizeof line, "%s: %s (%u.%u ms/frame)",
              stats_ok ? "Top measured bottleneck" : "STATS LOCK ERROR",
              bottleneck, bottleneck_ms / 10, bottleneck_ms % 10);
-    debug_draw_line(7, (unsigned)frame->width, (unsigned)frame->height, line);
+    debug_draw_line(slot, 7, line);
+    {
+        unsigned rows = DEBUG_OVERLAY_LINES * 16;
+        unsigned y_rows = rows < slot->tex_h[0] ? rows : slot->tex_h[0];
+        unsigned c_rows = rows / 2 < slot->tex_h[1] ? rows / 2 : slot->tex_h[1];
+        DCFlushRange(slot->tex[0], (u32)((y_rows + 3) & ~3u) * slot->tex_w[0]);
+        DCFlushRange(slot->tex[1], (u32)((c_rows + 3) & ~3u) * slot->tex_w[1]);
+        DCFlushRange(slot->tex[2], (u32)((c_rows + 3) & ~3u) * slot->tex_w[2]);
+    }
     debug_add(DEBUG_OVERLAY_TICKS, gettime() - now);
 }
 #endif
@@ -552,73 +563,84 @@ static int compare_i64(const void *a, const void *b)
     return x < y ? -1 : x > y;
 }
 
-#ifdef WII_DEBUG
-static size_t rgb_texture_offset(unsigned width, unsigned x, unsigned y)
+static void gx_yuv_stage(u8 stage, u8 coord, u8 map, u8 ksel, u8 d, u8 op, u8 clamp)
 {
-    return ((size_t)(y >> 2) * (width >> 2) + (x >> 2)) * 16 +
-           ((y & 3) << 2) + (x & 3);
-}
-#endif
-
-static int prepare_rgb_texture(unsigned width, unsigned height)
-{
-    unsigned padded_width = (width + 3) & ~3u;
-    unsigned padded_height = (height + 3) & ~3u;
-    size_t pixels;
-    uint16_t *texture;
-    if (!width || !height || padded_width > 1024 || padded_height > 1024)
-        return -1;
-    if (padded_width == rgb_texture_width && padded_height == rgb_texture_height)
-        return 0;
-    pixels = (size_t)padded_width * padded_height;
-    if (pixels > (size_t)-1 / sizeof *rgb_texture)
-        return -1;
-    texture = (uint16_t *)memalign(32, pixels * sizeof *rgb_texture);
-    if (!texture)
-        return -1;
-    free(rgb_texture);
-    rgb_texture = texture;
-    rgb_texture_width = padded_width;
-    rgb_texture_height = padded_height;
-    rgb_texture_size = pixels * sizeof *rgb_texture;
-    return 0;
+    GX_SetTevDirect(stage);
+    GX_SetTevSwapMode(stage, GX_TEV_SWAP0, GX_TEV_SWAP0);
+    GX_SetTevOrder(stage, coord, map, GX_COLORNULL);
+    GX_SetTevKColorSel(stage, ksel);
+    GX_SetTevColorIn(stage, GX_CC_ZERO, GX_CC_TEXC, GX_CC_KONST, d);
+    GX_SetTevColorOp(stage, op, GX_TB_ZERO, GX_CS_SCALE_1, clamp, GX_TEVPREV);
+    GX_SetTevAlphaIn(stage, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO);
+    GX_SetTevAlphaOp(stage, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
 }
 
-static int draw_frame(const m264_frame *frame, int bt709, int full_range)
+static void gx_setup_yuv_tev(int bt709, int full_range)
 {
+    yuv_tev_params p;
+    GXColorS10 offsets;
+    u8 stage = 0;
+    yuv_tev_setup(&p, bt709, full_range);
+    offsets.r = p.off[0];
+    offsets.g = p.off[1];
+    offsets.b = p.off[2];
+    offsets.a = 255;
+    GX_SetTevColorS10(GX_TEVREG0, offsets);
+    GX_SetTevKColor(GX_KCOLOR0, (GXColor){0, 0, p.kb, p.ky});
+    GX_SetTevKColor(GX_KCOLOR1, (GXColor){p.kr, 0, 0, 0});
+    GX_SetTevKColor(GX_KCOLOR2, (GXColor){0, p.kgv, 0, 0});
+    GX_SetTevKColor(GX_KCOLOR3, (GXColor){0, p.kgu, 0, 0});
+    gx_yuv_stage(stage++, GX_TEXCOORD0, GX_TEXMAP0, GX_TEV_KCSEL_1, GX_CC_C0, GX_TEV_ADD, GX_FALSE);
+    if (p.ky)
+        gx_yuv_stage(stage++, GX_TEXCOORD0, GX_TEXMAP0, GX_TEV_KCSEL_K0_A, GX_CC_CPREV, GX_TEV_ADD, GX_FALSE);
+    gx_yuv_stage(stage++, GX_TEXCOORD1, GX_TEXMAP2, GX_TEV_KCSEL_K1, GX_CC_CPREV, GX_TEV_ADD, GX_FALSE);
+    gx_yuv_stage(stage++, GX_TEXCOORD1, GX_TEXMAP2, GX_TEV_KCSEL_K1, GX_CC_CPREV, GX_TEV_ADD, GX_FALSE);
+    gx_yuv_stage(stage++, GX_TEXCOORD1, GX_TEXMAP2, GX_TEV_KCSEL_K2, GX_CC_CPREV, GX_TEV_SUB, GX_FALSE);
+    gx_yuv_stage(stage++, GX_TEXCOORD1, GX_TEXMAP1, GX_TEV_KCSEL_K3, GX_CC_CPREV, GX_TEV_SUB, GX_FALSE);
+    gx_yuv_stage(stage++, GX_TEXCOORD1, GX_TEXMAP1, GX_TEV_KCSEL_K0, GX_CC_CPREV, GX_TEV_ADD, GX_FALSE);
+    gx_yuv_stage(stage++, GX_TEXCOORD1, GX_TEXMAP1, GX_TEV_KCSEL_K0, GX_CC_CPREV, GX_TEV_ADD, GX_FALSE);
+    gx_yuv_stage(stage++, GX_TEXCOORD1, GX_TEXMAP1, GX_TEV_KCSEL_K0, GX_CC_CPREV, GX_TEV_ADD, GX_TRUE);
+    GX_SetNumTevStages(stage);
+}
+
+static void gx_load_i8(GXTexObj *obj, const video_frame_slot *slot, int plane, u8 map)
+{
+    GX_InitTexObj(obj, slot->tex[plane], (u16)slot->tex_w[plane], (u16)slot->tex_h[plane],
+                  GX_TF_I8, GX_CLAMP, GX_CLAMP, GX_FALSE);
+    GX_InitTexObjFilterMode(obj, GX_LINEAR, GX_LINEAR);
+    GX_LoadTexObj(obj, map);
+}
+
+static int draw_frame(const video_frame_slot *slot)
+{
+    const m264_frame *frame = &slot->frame;
     unsigned width, height;
     unsigned screen_width = video_mode->fbWidth;
     unsigned screen_height = video_mode->efbHeight;
     float aspect, draw_x = 0, draw_y = 0;
     float draw_width, draw_height = screen_height;
     float logical_width;
-    float u_max, v_max;
-    GXTexObj texture;
-    uint64_t convert_start, gx_start, vsync_start;
+    float u_max, v_max, cu0, cu1, cv1;
+    GXTexObj tex_y, tex_u, tex_v;
+    uint64_t gx_start, vsync_start;
     unsigned back_buffer = front_buffer ^ 1;
-    if (!frame || frame->width <= 0 || frame->height <= 0 ||
-        !frame->plane[0] || !frame->plane[1] || !frame->plane[2])
+    int tev_mode;
+    if (!slot || frame->width <= 0 || frame->height <= 0 ||
+        !slot->tex[0] || !slot->tex[1] || !slot->tex[2])
         return -1;
     width = (unsigned)frame->width;
     height = (unsigned)frame->height;
-    if (frame->stride[0] < frame->width ||
-        frame->stride[1] < (int)((width + 1) / 2) ||
-        frame->stride[2] < (int)((width + 1) / 2) ||
-        prepare_rgb_texture(width, height))
-        return -1;
-    convert_start = gettime();
-    yuv_to_rgb565(rgb_texture, rgb_texture_width, rgb_texture_height,
-                  frame->plane, frame->stride, width, height, bt709, full_range);
-    debug_add(DEBUG_CONVERT_TICKS, gettime() - convert_start);
-    debug_add(DEBUG_CONVERT_FRAMES, 1);
-    debug_overlay(frame);
-    DCFlushRange(rgb_texture, rgb_texture_size);
+    debug_overlay(slot);
     gx_start = gettime();
-    GX_InitTexObj(&texture, rgb_texture, rgb_texture_width, rgb_texture_height,
-                  GX_TF_RGB565, GX_CLAMP, GX_CLAMP, GX_FALSE);
-    GX_InitTexObjFilterMode(&texture, GX_LINEAR, GX_LINEAR);
-    GX_LoadTexObj(&texture, GX_TEXMAP0);
+    tev_mode = (slot->bt709 ? 1 : 0) | (slot->full_range ? 2 : 0);
+    if (tev_mode != gx_tev_mode) {
+        gx_setup_yuv_tev(slot->bt709, slot->full_range);
+        gx_tev_mode = tev_mode;
+    }
     GX_InvalidateTexAll();
+    gx_load_i8(&tex_y, slot, 0, GX_TEXMAP0);
+    gx_load_i8(&tex_u, slot, 1, GX_TEXMAP1);
+    gx_load_i8(&tex_v, slot, 2, GX_TEXMAP2);
     aspect = (float)width / height;
     logical_width = (float)screen_height * output_aspect;
     draw_width = logical_width;
@@ -629,23 +651,30 @@ static int draw_frame(const m264_frame *frame, int bt709, int full_range)
         draw_width = (float)screen_height * aspect;
         draw_x = (logical_width - draw_width) * 0.5f;
     }
-    u_max = (float)width / rgb_texture_width;
-    v_max = (float)height / rgb_texture_height;
-    GX_SetViewport(0, 0, screen_width, screen_height, 0, 1);
+    u_max = (float)width / slot->tex_w[0];
+    v_max = (float)height / slot->tex_h[0];
+    cu0 = 0.25f / slot->tex_w[1];
+    cu1 = (float)((width + 1) / 2) / slot->tex_w[1] + cu0;
+    cv1 = (float)((height + 1) / 2) / slot->tex_h[1];
+    GX_SetViewport(1.0f / 24.0f, 1.0f / 24.0f, screen_width, screen_height, 0, 1);
     GX_SetScissor(0, 0, screen_width, screen_height);
     GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
     GX_Position3f32(draw_x, draw_y, 0);
     GX_Color4u8(255, 255, 255, 255);
     GX_TexCoord2f32(0, 0);
+    GX_TexCoord2f32(cu0, 0);
     GX_Position3f32(draw_x + draw_width, draw_y, 0);
     GX_Color4u8(255, 255, 255, 255);
     GX_TexCoord2f32(u_max, 0);
+    GX_TexCoord2f32(cu1, 0);
     GX_Position3f32(draw_x + draw_width, draw_y + draw_height, 0);
     GX_Color4u8(255, 255, 255, 255);
     GX_TexCoord2f32(u_max, v_max);
+    GX_TexCoord2f32(cu1, cv1);
     GX_Position3f32(draw_x, draw_y + draw_height, 0);
     GX_Color4u8(255, 255, 255, 255);
     GX_TexCoord2f32(0, v_max);
+    GX_TexCoord2f32(cu0, cv1);
     GX_End();
     GX_CopyDisp(framebuffers[back_buffer], GX_TRUE);
     GX_DrawDone();
@@ -706,7 +735,7 @@ static int show_decoded_frame(const video_frame_slot *slot, const mmp4_track *tr
     uint64_t target = frame_target_us(track, base, slot->pts);
     if (wait_for_frame(start, target))
         return -1;
-    if (draw_frame(&slot->frame, slot->bt709, slot->full_range))
+    if (draw_frame(slot))
         return -1;
     debug_record_sync(start, target);
     return 0;
@@ -725,8 +754,9 @@ static int video_queue_push(const m264_frame *frame, int64_t pts,
                             int matrix, int full_range)
 {
     size_t width, height, chroma_width, chroma_height;
-    size_t y_bytes, chroma_bytes, bytes, i;
+    size_t y_bytes, chroma_bytes, bytes;
     uint8_t *storage, *u, *v;
+    uint64_t tile_start;
     video_frame_slot *slot;
     uint64_t queue_wait_ticks = 0;
     if (frame->width <= 0 || frame->height <= 0)
@@ -735,11 +765,10 @@ static int video_queue_push(const m264_frame *frame, int64_t pts,
     height = (size_t)frame->height;
     chroma_width = (width + 1) / 2;
     chroma_height = (height + 1) / 2;
-    if (width > (size_t)-1 / height ||
-        chroma_width > (size_t)-1 / chroma_height)
+    if (width > 1024 || height > 1024)
         return -1;
-    y_bytes = width * height;
-    chroma_bytes = chroma_width * chroma_height;
+    y_bytes = yuv_i8_size((unsigned)width, (unsigned)height);
+    chroma_bytes = yuv_i8_size((unsigned)chroma_width, (unsigned)chroma_height);
     if (chroma_bytes > ((size_t)-1 - y_bytes) / 2)
         return -1;
     bytes = y_bytes + chroma_bytes * 2;
@@ -775,7 +804,7 @@ static int video_queue_push(const m264_frame *frame, int64_t pts,
     slot = &video_frames.slots[video_frames.write_index];
     storage = slot->storage;
     if (!storage || slot->allocated != bytes) {
-        storage = (uint8_t *)malloc(bytes);
+        storage = (uint8_t *)memalign(32, bytes);
         if (!storage) {
             LWP_MutexLock(video_frames.mutex);
             video_frames.bytes -= bytes;
@@ -788,12 +817,16 @@ static int video_queue_push(const m264_frame *frame, int64_t pts,
     }
     u = storage + y_bytes;
     v = u + chroma_bytes;
-    for (i = 0; i < height; i++)
-        memcpy(storage + i * width, frame->plane[0] + i * frame->stride[0], width);
-    for (i = 0; i < chroma_height; i++) {
-        memcpy(u + i * chroma_width, frame->plane[1] + i * frame->stride[1], chroma_width);
-        memcpy(v + i * chroma_width, frame->plane[2] + i * frame->stride[2], chroma_width);
-    }
+    tile_start = gettime();
+    yuv_plane_to_i8(storage, frame->plane[0], frame->stride[0],
+                    (unsigned)width, (unsigned)height);
+    yuv_plane_to_i8(u, frame->plane[1], frame->stride[1],
+                    (unsigned)chroma_width, (unsigned)chroma_height);
+    yuv_plane_to_i8(v, frame->plane[2], frame->stride[2],
+                    (unsigned)chroma_width, (unsigned)chroma_height);
+    DCFlushRange(storage, (u32)bytes);
+    debug_add(DEBUG_CONVERT_TICKS, gettime() - tile_start);
+    debug_add(DEBUG_CONVERT_FRAMES, 1);
     if (LWP_MutexLock(video_frames.mutex) < 0) {
         free(storage);
         return -1;
@@ -815,9 +848,16 @@ static int video_queue_push(const m264_frame *frame, int64_t pts,
     slot->frame.plane[0] = storage;
     slot->frame.plane[1] = u;
     slot->frame.plane[2] = v;
-    slot->frame.stride[0] = frame->width;
-    slot->frame.stride[1] = (int)chroma_width;
-    slot->frame.stride[2] = (int)chroma_width;
+    slot->tex[0] = storage;
+    slot->tex[1] = u;
+    slot->tex[2] = v;
+    slot->tex_w[0] = yuv_i8_width((unsigned)width);
+    slot->tex_h[0] = yuv_i8_height((unsigned)height);
+    slot->tex_w[1] = slot->tex_w[2] = yuv_i8_width((unsigned)chroma_width);
+    slot->tex_h[1] = slot->tex_h[2] = yuv_i8_height((unsigned)chroma_height);
+    slot->frame.stride[0] = (int)slot->tex_w[0];
+    slot->frame.stride[1] = (int)slot->tex_w[1];
+    slot->frame.stride[2] = (int)slot->tex_w[2];
     video_frames.write_index = (video_frames.write_index + 1) % VIDEO_QUEUE_CAPACITY;
     video_frames.count++;
     LWP_MutexUnlock(video_frames.mutex);
@@ -947,16 +987,24 @@ static int video_decode_frame(video_decode_job *job, const m264_frame *frame,
 
 static int64_t video_worker_lag_us(void)
 {
-    size_t count = 0;
+    size_t count = 0, bytes = 0, capacity = VIDEO_QUEUE_CAPACITY;
+    if (!video_frames.playing)
+        return 0;
     if (LWP_MutexLock(video_frames.mutex) == 0) {
         count = video_frames.count;
+        bytes = video_frames.bytes;
         LWP_MutexUnlock(video_frames.mutex);
     }
-    if (count >= VIDEO_QUEUE_CAPACITY * 3 / 4)
+    if (count && bytes >= count) {
+        size_t by_bytes = VIDEO_QUEUE_MAX_BYTES / (bytes / count);
+        if (by_bytes < capacity)
+            capacity = by_bytes ? by_bytes : 1;
+    }
+    if (count >= capacity * 3 / 4)
         return -2000000;
-    if (count >= VIDEO_QUEUE_CAPACITY / 2)
+    if (count >= capacity / 2)
         return -500000;
-    if (count <= VIDEO_QUEUE_CAPACITY / 4)
+    if (count <= capacity / 4)
         return 500000;
     return 0;
 }
@@ -1166,6 +1214,7 @@ static int decode_video(const uint8_t *data, size_t size, const mmp4_track *trac
         audio.decoder = NULL;
     }
     start = gettime();
+    video_frames.playing = 1;
     for (;;) {
         int popped = video_queue_pop(&slot);
         if (popped < 0) {
@@ -1310,6 +1359,19 @@ static int video_init(void)
     } else {
         output_aspect_fallback = 1;
     }
+    {
+        s8 hoffset = 0;
+        int x_origin;
+        video_mode->viWidth = output_aspect > 1.5f ? 711 : 704;
+        x_origin = (VI_MAX_WIDTH_NTSC - video_mode->viWidth) / 2;
+        if (CONF_GetDisplayOffsetH(&hoffset) == 0)
+            x_origin += hoffset;
+        if (x_origin < 0)
+            x_origin = 0;
+        if (x_origin > VI_MAX_WIDTH_NTSC - video_mode->viWidth)
+            x_origin = VI_MAX_WIDTH_NTSC - video_mode->viWidth;
+        video_mode->viXOrigin = (u16)x_origin;
+    }
     framebuffers[0] = (uint8_t *)VIDEO_GetCurrentFramebuffer();
     framebuffers[1] = (uint8_t *)MEM_K0_TO_K1(SYS_AllocateFramebuffer(video_mode));
     if (!framebuffers[0] || !framebuffers[1])
@@ -1333,13 +1395,16 @@ static int video_init(void)
     memset(gx_fifo, 0, 256 * 1024);
     GX_Init(gx_fifo, 256 * 1024);
     GX_SetCopyClear((GXColor){0, 0, 0, 255}, GX_MAX_Z24);
-    GX_SetViewport(0, 0, video_mode->fbWidth, video_mode->efbHeight, 0, 1);
+    GX_SetViewport(1.0f / 24.0f, 1.0f / 24.0f, video_mode->fbWidth, video_mode->efbHeight, 0, 1);
     y_scale = GX_GetYScaleFactor(video_mode->efbHeight, video_mode->xfbHeight);
     xfb_height = GX_SetDispCopyYScale(y_scale);
     GX_SetScissor(0, 0, video_mode->fbWidth, video_mode->efbHeight);
     GX_SetDispCopySrc(0, 0, video_mode->fbWidth, video_mode->efbHeight);
     GX_SetDispCopyDst(video_mode->fbWidth, xfb_height);
-    GX_SetCopyFilter(video_mode->aa, video_mode->sample_pattern, GX_TRUE, video_mode->vfilter);
+    {
+        static u8 sharp[7] = {0, 0, 21, 22, 21, 0, 0};
+        GX_SetCopyFilter(video_mode->aa, video_mode->sample_pattern, GX_TRUE, sharp);
+    }
     GX_SetFieldMode(video_mode->field_rendering,
                     video_mode->viHeight == 2 * video_mode->xfbHeight ? GX_ENABLE : GX_DISABLE);
     GX_SetDispCopyGamma(GX_GM_1_0);
@@ -1354,15 +1419,17 @@ static int video_init(void)
     GX_SetVtxDesc(GX_VA_POS, GX_DIRECT);
     GX_SetVtxDesc(GX_VA_CLR0, GX_DIRECT);
     GX_SetVtxDesc(GX_VA_TEX0, GX_DIRECT);
+    GX_SetVtxDesc(GX_VA_TEX1, GX_DIRECT);
     GX_SetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
     GX_SetVtxAttrFmt(GX_VTXFMT0, GX_VA_CLR0, GX_CLR_RGBA, GX_RGBA8, 0);
     GX_SetVtxAttrFmt(GX_VTXFMT0, GX_VA_TEX0, GX_TEX_ST, GX_F32, 0);
+    GX_SetVtxAttrFmt(GX_VTXFMT0, GX_VA_TEX1, GX_TEX_ST, GX_F32, 0);
     GX_SetNumChans(1);
-    GX_SetNumTexGens(1);
+    GX_SetNumTexGens(2);
     GX_SetTexCoordGen(GX_TEXCOORD0, GX_TG_MTX2x4, GX_TG_TEX0, GX_IDENTITY);
-    GX_SetNumTevStages(1);
-    GX_SetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD0, GX_TEXMAP0, GX_COLOR0A0);
-    GX_SetTevOp(GX_TEVSTAGE0, GX_MODULATE);
+    GX_SetTexCoordGen(GX_TEXCOORD1, GX_TG_MTX2x4, GX_TG_TEX1, GX_IDENTITY);
+    gx_setup_yuv_tev(0, 0);
+    gx_tev_mode = 0;
     guMtxIdentity(model);
     guOrtho(projection, 0, video_mode->efbHeight, 0,
             video_mode->efbHeight * output_aspect, 0, 1);
@@ -1423,7 +1490,6 @@ int main(void)
         ASND_End();
     mmp4_close(&file);
     free(data);
-    free(rgb_texture);
     free(gx_fifo);
 #ifdef WII_DEBUG
     if (debug_mutex_ready)

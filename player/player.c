@@ -37,15 +37,26 @@ static void sleep_us(i64 us) {
 
 static int clamp8(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
 
+typedef struct { int ys, yo, ru, gu, gv, bv; } yuvk_t;
+static void yuvk_init(yuvk_t *k, int csp) {
+    int bt709 = csp & 1, full = (csp >> 1) & 1;
+    k->ys = full ? 256 : 298; k->yo = full ? 0 : 16;
+    k->ru = bt709 ? (full ? 403 : 459) : (full ? 359 : 409);
+    k->gu = bt709 ? (full ? 48 : 55) : (full ? 88 : 100);
+    k->gv = bt709 ? (full ? 120 : 136) : (full ? 183 : 208);
+    k->bv = bt709 ? (full ? 475 : 541) : (full ? 454 : 516);
+}
+
 #if defined(__SSE2__)
 #define KPAIR(a, b) _mm_set1_epi32((int)(((unsigned)(b) << 16) | ((unsigned)(a) & 0xffffu)))
 
-static inline void yuv8(__m128i y, __m128i u, __m128i v, uint32_t *dst, int ru, int gu, int gv, int bv) {
+static inline void yuv8(__m128i y, __m128i u, __m128i v, uint32_t *dst, const yuvk_t *k) {
+    const int ys = k->ys, ru = k->ru, gu = k->gu, gv = k->gv, bv = k->bv;
     __m128i z = _mm_setzero_si128(), rnd = _mm_set1_epi32(128);
-    __m128i y16 = _mm_sub_epi16(_mm_unpacklo_epi8(y, z), _mm_set1_epi16(16));
+    __m128i y16 = _mm_sub_epi16(_mm_unpacklo_epi8(y, z), _mm_set1_epi16((short)k->yo));
     __m128i u16 = _mm_sub_epi16(_mm_unpacklo_epi8(u, z), _mm_set1_epi16(128));
     __m128i v16 = _mm_sub_epi16(_mm_unpacklo_epi8(v, z), _mm_set1_epi16(128));
-    __m128i kr = KPAIR(298, ru), kg = KPAIR(298, -gv), ku = KPAIR(-gu, 0), kb = KPAIR(298, bv);
+    __m128i kr = KPAIR(ys, ru), kg = KPAIR(ys, -gv), ku = KPAIR(-gu, 0), kb = KPAIR(ys, bv);
     __m128i yv0 = _mm_unpacklo_epi16(y16, v16), yv1 = _mm_unpackhi_epi16(y16, v16);
     __m128i yu0 = _mm_unpacklo_epi16(y16, u16), yu1 = _mm_unpackhi_epi16(y16, u16);
     __m128i uz0 = _mm_unpacklo_epi16(u16, z), uz1 = _mm_unpackhi_epi16(u16, z);
@@ -61,63 +72,76 @@ static inline void yuv8(__m128i y, __m128i u, __m128i v, uint32_t *dst, int ru, 
     _mm_storeu_si128((__m128i *)dst, _mm_unpacklo_epi16(bg, ra));
     _mm_storeu_si128((__m128i *)(dst + 4), _mm_unpackhi_epi16(bg, ra));
 }
-static inline __m128i dup4(const uint8_t *p) { uint32_t t; __m128i v; memcpy(&t, p, 4); v = _mm_cvtsi32_si128((int)t); return _mm_unpacklo_epi8(v, v); }
 #endif
 
-static void yuv_to_xrgb(const m264_frame *f, uint32_t *dst, int dstride, int dw, int dh, int bt709) {
-    int x, y, i, *xs, ru, gu, gv, bv;
-    int ytab[256], rvtab[256], gutab[256], gvtab[256], bvtab[256];
-    if (dw <= 0 || dh <= 0) return;
-    if (bt709) { ru = 459; gu = 55; gv = 136; bv = 541; } else { ru = 409; gu = 100; gv = 208; bv = 516; }
-#if defined(__SSE2__)
-    if (dw == f->width && dh == f->height && !(dw & 7)) {
-        for (y = 0; y < dh; y++) {
-            const uint8_t *Y = f->plane[0] + (size_t)y * f->stride[0];
-            const uint8_t *U = f->plane[1] + (size_t)(y >> 1) * f->stride[1];
-            const uint8_t *V = f->plane[2] + (size_t)(y >> 1) * f->stride[2];
-            uint32_t *o = dst + (size_t)y * dstride;
-            for (x = 0; x < dw; x += 8) {
-                yuv8(_mm_loadl_epi64((const __m128i *)(Y + x)), dup4(U + (x >> 1)), dup4(V + (x >> 1)), o + x, ru, gu, gv, bv);
-            }
-        }
-        return;
-    }
-#endif
-    xs = (int *)malloc((size_t)dw * sizeof(int)); if (!xs) return;
-    for (x = 0; x < dw; x++) xs[x] = (int)((i64)x * f->width / dw);
-    for (i = 0; i < 256; i++) {
-        ytab[i] = 298 * (i - 16);
-        rvtab[i] = ru * (i - 128);
-        gutab[i] = -gu * (i - 128);
-        gvtab[i] = -gv * (i - 128);
-        bvtab[i] = bv * (i - 128);
+static i64 map_pos(int i, int n_src, int n_dst) {
+    return (((i64)(2 * i + 1) * n_src << 16) / (2 * (i64)n_dst)) - 32768;
+}
+static void tap2(i64 pos, int n, int *i0, int *i1, int *frac) {
+    if (pos <= 0) { *i0 = *i1 = 0; *frac = 0; return; }
+    *i0 = (int)(pos >> 16); *frac = (int)((pos >> 8) & 255);
+    if (*i0 >= n - 1) { *i0 = *i1 = n - 1; *frac = 0; }
+    else *i1 = *i0 + 1;
+}
+
+static void yuv_to_xrgb(const m264_frame *f, uint32_t *dst, int dstride, int dw, int dh, int csp) {
+    const int w = f->width, h = f->height, cw = (w + 1) >> 1, ch = (h + 1) >> 1;
+    int x, y, *tab;
+    int *lx0, *lx1, *lf, *cx0, *cx1, *cf;
+    uint16_t *yr, *ur, *vr;
+    yuvk_t k;
+    if (dw <= 0 || dh <= 0 || w <= 0 || h <= 0) return;
+    yuvk_init(&k, csp);
+    tab = (int *)malloc((size_t)dw * 6 * sizeof(int));
+    yr = (uint16_t *)malloc(((size_t)w + 2 * (size_t)cw + 16) * sizeof *yr);
+    if (!tab || !yr) { free(tab); free(yr); return; }
+    ur = yr + w; vr = ur + cw;
+    lx0 = tab; lx1 = lx0 + dw; lf = lx1 + dw; cx0 = lf + dw; cx1 = cx0 + dw; cf = cx1 + dw;
+    for (x = 0; x < dw; x++) {
+        i64 p = map_pos(x, w, dw);
+        tap2(p, w, &lx0[x], &lx1[x], &lf[x]);
+        tap2(p / 2, cw, &cx0[x], &cx1[x], &cf[x]);
     }
     for (y = 0; y < dh; y++) {
-        int sy = (int)((i64)y * f->height / dh);
-        const uint8_t *Y = f->plane[0] + (size_t)sy * f->stride[0];
-        const uint8_t *U = f->plane[1] + (size_t)(sy >> 1) * f->stride[1];
-        const uint8_t *V = f->plane[2] + (size_t)(sy >> 1) * f->stride[2];
+        i64 p = map_pos(y, h, dh);
+        int y0, y1, fy, c0, c1, fc, i;
+        const uint8_t *a, *b;
         uint32_t *o = dst + (size_t)y * dstride;
+        tap2(p, h, &y0, &y1, &fy);
+        tap2((p - 32768) / 2, ch, &c0, &c1, &fc);
+        a = f->plane[0] + (size_t)y0 * f->stride[0]; b = f->plane[0] + (size_t)y1 * f->stride[0];
+        for (i = 0; i < w; i++) yr[i] = (uint16_t)(a[i] * (256 - fy) + b[i] * fy);
+        a = f->plane[1] + (size_t)c0 * f->stride[1]; b = f->plane[1] + (size_t)c1 * f->stride[1];
+        for (i = 0; i < cw; i++) ur[i] = (uint16_t)(a[i] * (256 - fc) + b[i] * fc);
+        a = f->plane[2] + (size_t)c0 * f->stride[2]; b = f->plane[2] + (size_t)c1 * f->stride[2];
+        for (i = 0; i < cw; i++) vr[i] = (uint16_t)(a[i] * (256 - fc) + b[i] * fc);
         x = 0;
 #if defined(__SSE2__)
         for (; x + 8 <= dw; x += 8) {
             uint8_t yy[8], uu[8], vv[8];
-            int k;
-            for (k = 0; k < 8; k++) {
-                int sx = xs[x + k];
-                yy[k] = Y[sx]; uu[k] = U[sx >> 1]; vv[k] = V[sx >> 1];
+            int j;
+            for (j = 0; j < 8; j++) {
+                int q = x + j, fl = lf[q], fq = cf[q];
+                yy[j] = (uint8_t)((yr[lx0[q]] * (256 - fl) + yr[lx1[q]] * fl + 32768) >> 16);
+                uu[j] = (uint8_t)((ur[cx0[q]] * (256 - fq) + ur[cx1[q]] * fq + 32768) >> 16);
+                vv[j] = (uint8_t)((vr[cx0[q]] * (256 - fq) + vr[cx1[q]] * fq + 32768) >> 16);
             }
-            yuv8(_mm_loadl_epi64((const __m128i *)yy), _mm_loadl_epi64((const __m128i *)uu), _mm_loadl_epi64((const __m128i *)vv), o + x, ru, gu, gv, bv);
+            yuv8(_mm_loadl_epi64((const __m128i *)yy), _mm_loadl_epi64((const __m128i *)uu),
+                 _mm_loadl_epi64((const __m128i *)vv), o + x, &k);
         }
 #endif
         for (; x < dw; x++) {
-            int sx = xs[x], c = ytab[Y[sx]], u = U[sx >> 1], v = V[sx >> 1];
-            o[x] = ((uint32_t)clamp8((c + rvtab[v] + 128) >> 8) << 16) |
-                   ((uint32_t)clamp8((c + gutab[u] + gvtab[v] + 128) >> 8) << 8) |
-                   (uint32_t)clamp8((c + bvtab[u] + 128) >> 8);
+            int fl = lf[x], fq = cf[x];
+            int yy = (yr[lx0[x]] * (256 - fl) + yr[lx1[x]] * fl + 32768) >> 16;
+            int u = ((ur[cx0[x]] * (256 - fq) + ur[cx1[x]] * fq + 32768) >> 16) - 128;
+            int v = ((vr[cx0[x]] * (256 - fq) + vr[cx1[x]] * fq + 32768) >> 16) - 128;
+            int c = k.ys * (yy - k.yo);
+            o[x] = ((uint32_t)clamp8((c + k.ru * v + 128) >> 8) << 16) |
+                   ((uint32_t)clamp8((c - k.gu * u - k.gv * v + 128) >> 8) << 8) |
+                   (uint32_t)clamp8((c + k.bv * u + 128) >> 8);
         }
     }
-    free(xs);
+    free(tab); free(yr);
 }
 
 static void fit(int sw, int sh, int bw, int bh, int *ow, int *oh) {
@@ -129,7 +153,7 @@ static void fit(int sw, int sh, int bw, int bh, int *ow, int *oh) {
 
 typedef struct vo {
     int  (*open)(struct vo *, int w, int h);
-    void (*show)(struct vo *, const m264_frame *f, int bt709);
+    void (*show)(struct vo *, const m264_frame *f, int csp);
     int  (*events)(struct vo *);
     void (*close)(struct vo *);
     void *p;
@@ -257,13 +281,13 @@ static void x11_flip(x11_t *x) {
     else x->XPutImage(x->dpy, x->win, x->gc, x->img, 0, 0, 0, 0, (unsigned)x->W, (unsigned)x->H);
     x->XFlush(x->dpy);
 }
-static void x11_show(vo_t *v, const m264_frame *f, int bt709) {
+static void x11_show(vo_t *v, const m264_frame *f, int csp) {
     x11_t *x = (x11_t *)v->p; int dw, dh, ox, oy;
     fit(f->width, f->height, x->W, x->H, &dw, &dh); dw &= ~1; dh &= ~1;
     ox = (x->W - dw) / 2; oy = (x->H - dh) / 2;
     if (x->shm_busy) { x->XSync(x->dpy, 0); x->shm_busy = 0; }
     if (x->dirty) { memset(x->buf, 0, (size_t)x->W * x->H * 4); x->dirty = 0; }
-    yuv_to_xrgb(f, x->buf + (size_t)oy * x->W + ox, x->W, dw, dh, bt709);
+    yuv_to_xrgb(f, x->buf + (size_t)oy * x->W + ox, x->W, dw, dh, csp);
     x->have_frame = 1; x11_flip(x);
 }
 static int x11_events(vo_t *v) {
@@ -296,7 +320,11 @@ static void x11_close(vo_t *v) {
     free(x);
 }
 
-typedef struct { struct termios old; int raw; uint32_t *buf; size_t cap; char *out; size_t ocap; } term_t;
+typedef struct {
+    struct termios old; int raw; uint32_t *buf; size_t cap; char *out; size_t ocap;
+    uint32_t *shown;
+    size_t shown_cap; int sw, sh, sx, sy, tol;
+} term_t;
 
 static void term_restore(term_t *t) {
     if (!t->raw) return;
@@ -310,6 +338,8 @@ static int term_open(vo_t *v, int w, int h) {
     if (!isatty(1) || !isatty(0)) { fprintf(stderr, "terminal output needs a tty\n"); return -1; }
     tcgetattr(0, &t->old); n = t->old; n.c_lflag &= ~(tcflag_t)(ICANON | ECHO | ISIG); n.c_cc[VMIN] = 0; n.c_cc[VTIME] = 0;
     tcsetattr(0, TCSANOW, &n); t->raw = 1;
+    t->tol = getenv("M264_TERM_TOL") ? atoi(getenv("M264_TERM_TOL")) : 6;
+    if (t->tol < 0) t->tol = 0;
     (void)!write(1, "\x1b[?1049h\x1b[?25l\x1b[2J", 19);
     return 0;
 }
@@ -319,33 +349,79 @@ static size_t put_num(char *o, int v) {
     while (n) o[k++] = tmp[--n];
     return k;
 }
-static void term_show(vo_t *v, const m264_frame *f, int bt709) {
+static int col_near(uint32_t a, uint32_t b, int tol) {
+    int dr = (int)(a >> 16 & 255) - (int)(b >> 16 & 255), dg = (int)(a >> 8 & 255) - (int)(b >> 8 & 255);
+    int db = (int)(a & 255) - (int)(b & 255);
+    return dr <= tol && dr >= -tol && dg <= tol && dg >= -tol && db <= tol && db >= -tol;
+}
+static size_t put_rgb(char *o, uint32_t c) {
+    size_t n = put_num(o, (int)(c >> 16 & 255)); o[n++] = ';';
+    n += put_num(o + n, (int)(c >> 8 & 255)); o[n++] = ';';
+    n += put_num(o + n, (int)(c & 255));
+    return n;
+}
+
+static void term_show(vo_t *v, const m264_frame *f, int csp) {
     term_t *t = (term_t *)v->p; struct winsize ws; int cols = 80, rows = 24, pw, ph, dw, dh, ox, oy, x, y;
-    size_t n = 0, need;
+    const uint32_t NONE = 0xffffffffu;
+    size_t n = 0, need, cells;
+    uint32_t lf = NONE, lb = NONE;
     if (ioctl(1, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0) { cols = ws.ws_col; rows = ws.ws_row; }
     pw = cols; ph = rows * 2;
     fit(f->width, f->height, pw, ph, &dw, &dh); dh &= ~1;
     if (dh < 2) dh = 2;
     if ((size_t)dw * dh > t->cap) { free(t->buf); t->cap = (size_t)dw * dh; t->buf = (uint32_t *)malloc(t->cap * 4); }
-    need = (size_t)cols * rows * 40 + 64;
+    need = (size_t)cols * rows * 48 + 64;
     if (need > t->ocap) { free(t->out); t->ocap = need; t->out = (char *)malloc(need); }
-    if (!t->buf || !t->out) return;
-    yuv_to_xrgb(f, t->buf, dw, dw, dh, bt709);
+    cells = (size_t)dw * dh;
+    if (cells > t->shown_cap) { free(t->shown); t->shown_cap = cells; t->shown = (uint32_t *)malloc(cells * 4); t->sw = 0; }
+    if (!t->buf || !t->out || !t->shown) return;
+    yuv_to_xrgb(f, t->buf, dw, dw, dh, csp);
     ox = (pw - dw) / 2; oy = (rows - dh / 2) / 2;
-    memcpy(t->out, "\x1b[H", 3); n = 3;
-    for (y = 0; y < dh; y += 2) {
-        uint32_t lf = 0xffffffffu, lb = 0xffffffffu;
-        n += (size_t)sprintf(t->out + n, "\x1b[%d;%dH", oy + y / 2 + 1, ox + 1);
-        for (x = 0; x < dw; x++) {
-            uint32_t a = t->buf[(size_t)y * dw + x], b = t->buf[(size_t)(y + 1) * dw + x];
-            if (a != lf) { memcpy(t->out + n, "\x1b[38;2;", 7); n += 7; n += put_num(t->out + n, (int)(a >> 16 & 255)); t->out[n++] = ';';
-                           n += put_num(t->out + n, (int)(a >> 8 & 255)); t->out[n++] = ';'; n += put_num(t->out + n, (int)(a & 255)); t->out[n++] = 'm'; lf = a; }
-            if (b != lb) { memcpy(t->out + n, "\x1b[48;2;", 7); n += 7; n += put_num(t->out + n, (int)(b >> 16 & 255)); t->out[n++] = ';';
-                           n += put_num(t->out + n, (int)(b >> 8 & 255)); t->out[n++] = ';'; n += put_num(t->out + n, (int)(b & 255)); t->out[n++] = 'm'; lb = b; }
-            memcpy(t->out + n, "\xe2\x96\x80", 3); n += 3;
-        }
-        memcpy(t->out + n, "\x1b[0m", 4); n += 4;
+    if (t->sw != dw || t->sh != dh || t->sx != ox || t->sy != oy) {
+        memcpy(t->out, "\x1b[0m\x1b[2J", 8); n = 8;
+        for (x = 0; x < (int)cells; x++) t->shown[x] = NONE;
+        t->sw = dw; t->sh = dh; t->sx = ox; t->sy = oy;
     }
+    for (y = 0; y < dh; y += 2) {
+        const uint32_t *top = t->buf + (size_t)y * dw, *bot = top + dw;
+        uint32_t *st = t->shown + (size_t)y * dw, *sb = st + dw;
+        int cur = -1;
+        for (x = 0; x < dw; x++) {
+            uint32_t a = top[x], b = bot[x];
+            if (st[x] != NONE && col_near(a, st[x], t->tol) && col_near(b, sb[x], t->tol)) continue;
+            if (cur != x) {
+                if (cur >= 0 && x - cur <= 3) {
+                    for (; cur < x; cur++) {
+                        uint32_t ga = st[cur], gb = sb[cur];
+                        if (ga != lf || gb != lb) break;
+                        memcpy(t->out + n, "\xe2\x96\x80", 3); n += 3;
+                    }
+                }
+                if (cur != x) {
+                    if (cur >= 0) { t->out[n++] = '\x1b'; t->out[n++] = '['; n += put_num(t->out + n, x - cur); t->out[n++] = 'C'; }
+                    else {
+                        t->out[n++] = '\x1b'; t->out[n++] = '['; n += put_num(t->out + n, oy + y / 2 + 1);
+                        t->out[n++] = ';'; n += put_num(t->out + n, ox + x + 1); t->out[n++] = 'H';
+                    }
+                }
+            }
+            if (lf != NONE && col_near(a, lf, t->tol)) a = lf;
+            if (lb != NONE && col_near(b, lb, t->tol)) b = lb;
+            if (a != lf || b != lb) {
+                memcpy(t->out + n, "\x1b[", 2); n += 2;
+                if (a != lf) { memcpy(t->out + n, "38;2;", 5); n += 5; n += put_rgb(t->out + n, a); }
+                if (b != lb) {
+                    if (a != lf) t->out[n++] = ';';
+                    memcpy(t->out + n, "48;2;", 5); n += 5; n += put_rgb(t->out + n, b);
+                }
+                t->out[n++] = 'm'; lf = a; lb = b;
+            }
+            memcpy(t->out + n, "\xe2\x96\x80", 3); n += 3;
+            st[x] = a; sb[x] = b; cur = x + 1;
+        }
+    }
+    if (lf != NONE) { memcpy(t->out + n, "\x1b[0m", 4); n += 4; }
     { size_t off = 0; while (off < n) { ssize_t w = write(1, t->out + off, n - off); if (w <= 0) break; off += (size_t)w; } }
 }
 static int term_events(vo_t *v) {
@@ -355,7 +431,7 @@ static int term_events(vo_t *v) {
     }
     return 0;
 }
-static void term_close(vo_t *v) { term_t *t = (term_t *)v->p; if (!t) return; term_restore(t); free(t->buf); free(t->out); free(t); }
+static void term_close(vo_t *v) { term_t *t = (term_t *)v->p; if (!t) return; term_restore(t); free(t->buf); free(t->out); free(t->shown); free(t); }
 
 typedef struct ao {
     int  (*open)(struct ao *, int rate, int ch);
@@ -623,7 +699,7 @@ int main(int argc, char **argv) {
     mmp4 mp; int have_mp4 = 0; const mmp4_track *vt = 0, *at = 0;
     vsrc_t vs; asrc_t as; vq_t vq; int have_v = 0, have_a = 0;
     vo_t vo; ao_t ao; int vo_open = 0, ao_open = 0, a_ch = 2, a_rate = 48000, a_down = 0;
-    m264_frame fr; i64 pend_pts = 0; int pend = 0, vw = 0, vh = 0, bt709 = 0;
+    m264_frame fr; i64 pend_pts = 0; int pend = 0, vw = 0, vh = 0, csp = 0;
     long a_written = 0, a_pend_off = 0, a_pend_n = 0; int a_eof = 0;
     i64 t0, last_clk = 0, wall_off = 0, shown = 0, dropped = 0, st_late_max = 0, st_show_max = 0, st_show_sum = 0, st_late_n = 0; int stats = getenv("M264_STATS") != 0; int audio_clock_live = 0;
     int16_t dm[MAAC_FRAME_SAMPLES * 2];
@@ -711,7 +787,17 @@ int main(int argc, char **argv) {
             for (;;) { got = vq_peek(&vq, &fr, &p, &eof); if (got || eof) break; sleep_us(1000); }
         if (got) { pend = 1; pend_pts = p; vw = fr.width; vh = fr.height; }
         else { vq_stop(&vq); fprintf(stderr, "no decodable video frames (%s)\n", vs.dec ? m264_error(vs.dec) : ""); have_v = 0; }
-        bt709 = vh >= 720;
+        {
+            int matrix = M264_MATRIX_UNSPECIFIED, full = 0;
+            if (vs.dec) m264_get_color_info(vs.dec, &matrix, &full);
+            if (vt && vt->color_matrix_coeffs >= 0)
+                matrix = vt->color_matrix_coeffs == 1 ? M264_MATRIX_BT709 :
+                         (vt->color_matrix_coeffs == 5 || vt->color_matrix_coeffs == 6) ? M264_MATRIX_BT601 :
+                         M264_MATRIX_UNSPECIFIED;
+            if (vt && vt->color_full_range >= 0) full = vt->color_full_range;
+            if (matrix == M264_MATRIX_UNSPECIFIED) matrix = vh >= 720 ? M264_MATRIX_BT709 : M264_MATRIX_BT601;
+            csp = (matrix == M264_MATRIX_BT709 ? 1 : 0) | (full ? 2 : 0);
+        }
     }
     if (have_a) {
         int n = asrc_next(&as);
@@ -801,7 +887,7 @@ int main(int argc, char **argv) {
                 if (clk - pend_pts > 120000) dropped++;
                 else {
                     i64 ts = stats ? now_us() : 0, late = clk - pend_pts;
-                    vo.show(&vo, &fr, bt709); shown++;
+                    vo.show(&vo, &fr, csp); shown++;
                     if (stats) { i64 d = now_us() - ts; st_show_sum += d; if (d > st_show_max) st_show_max = d; if (late > st_late_max) st_late_max = late; if (late > 41708) st_late_n++; }
                 }
                 vq_pop(&vq); pend = 0;

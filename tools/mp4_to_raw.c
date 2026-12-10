@@ -263,12 +263,13 @@ int main(int argc, char **argv) {
         }
         if (s.audio) {
             maac *dec = maac_new();
-            if (!dec || maac_set_asc(dec, s.audio->extra, s.audio->extra_size)) {
-                fprintf(stderr, "invalid AAC configuration\n");
-                maac_free(dec); source_close(&s); return 1;
+            if (!dec) { fprintf(stderr, "out of memory\n"); source_close(&s); return 1; }
+            if (maac_set_asc(dec, s.audio->extra, s.audio->extra_size)) {
+                fprintf(stderr, "warning: audio not supported (%s), video only\n", maac_error(dec));
+            } else {
+                rate = maac_get_info(dec)->sample_rate;
+                channels = maac_get_info(dec)->channels;
             }
-            rate = maac_get_info(dec)->sample_rate;
-            channels = maac_get_info(dec)->channels;
             maac_free(dec);
         }
         printf("%d %d %.9f %d %d\n", width, height, fps, rate, channels);

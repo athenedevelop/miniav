@@ -6,6 +6,20 @@
 #include <emmintrin.h>
 #endif
 
+#if defined(__GNUC__)
+#define M264_AINLINE static inline __attribute__((always_inline))
+#define M264_ALIGN(n) __attribute__((aligned(n)))
+#define M264_NOINLINE __attribute__((noinline))
+#define M264_LIKELY(x) __builtin_expect(!!(x), 1)
+#define M264_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define M264_AINLINE static inline
+#define M264_ALIGN(n)
+#define M264_NOINLINE
+#define M264_LIKELY(x) (x)
+#define M264_UNLIKELY(x) (x)
+#endif
+
 typedef struct {
     const uint8_t *d;
     size_t pos, nbits;
@@ -127,6 +141,9 @@ struct m264 {
     uint8_t *mbdbk;
     uint8_t *mbt8;
     uint8_t *mbskip, *mbdirect, *mbcbp, *mbdc, *mbcmode, *mbi16pcm;
+    uint8_t *mbuni, *mbqpc[2];
+    uint8_t qpc_lut[2][52];
+    int dbk_next, dbk_at, mb_prefix;
     cavlc_luts cavlc_lut;
     m264_cabac cabac;
     int use_cabac;
@@ -138,6 +155,11 @@ struct m264 {
     m264_stream_t stream;
 };
 
+static void set_nzmask(m264 *d, int mbx, int mby);
+static void set_mbqp(m264 *d, int mbn, int qp);
+static void deblock_rows(m264 *d, int end);
+static void deblock_progress(m264 *d, int done);
+
 static int fail(m264 *d, const char *msg, int code) {
     d->err_code = code;
     if (msg) { strncpy(d->err_msg, msg, sizeof(d->err_msg) - 1); d->err_msg[sizeof(d->err_msg) - 1] = 0; }
@@ -145,47 +167,98 @@ static int fail(m264 *d, const char *msg, int code) {
 }
 
 static int clip1(int x) { return x < 0 ? 0 : x > 255 ? 255 : x; }
+M264_AINLINE int clip_u8(int v) { return M264_LIKELY((unsigned)v <= 255) ? v : (~v >> 31) & 255; }
+
+M264_AINLINE void copy_block(uint8_t *dst, int ds, const uint8_t *src, int ss, int w, int h) {
+    int y;
+    switch (w) {
+    case 16: for (y = 0; y < h; y++, dst += ds, src += ss) memcpy(dst, src, 16); break;
+    case 8: for (y = 0; y < h; y++, dst += ds, src += ss) memcpy(dst, src, 8); break;
+    case 4: for (y = 0; y < h; y++, dst += ds, src += ss) memcpy(dst, src, 4); break;
+    case 2: for (y = 0; y < h; y++, dst += ds, src += ss) memcpy(dst, src, 2); break;
+    default: for (y = 0; y < h; y++, dst += ds, src += ss) memcpy(dst, src, (size_t)w); break;
+    }
+}
 static int clip3(int lo, int hi, int x) { return x < lo ? lo : x > hi ? hi : x; }
 static int iabs(int x) { return x < 0 ? -x : x; }
 static int imax(int a, int b) { return a > b ? a : b; }
 static int imin(int a, int b) { return a < b ? a : b; }
 static int median3(int a, int b, int c) { return imax(imin(a, b), imin(imax(a, b), c)); }
 
-static uint32_t br_peek(br_t *b, int n) {
-    size_t byte;
-    unsigned bit;
+static inline uint32_t rd_be32(const uint8_t *p) {
+#if defined(__GNUC__) && defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && defined(__ORDER_BIG_ENDIAN__)
     uint32_t v;
-    if (b->err) return 0;
-    if (n < 0 || n > 32) { b->err = 1; return 0; }
-    if (n == 0) return 0;
-    if (b->pos > b->nbits + 8) return 0;
-    byte = b->pos >> 3;
-    bit = (unsigned)(b->pos & 7);
-    v = ((uint32_t)b->d[byte] << 24) |
-        ((uint32_t)b->d[byte + 1] << 16) |
-        ((uint32_t)b->d[byte + 2] << 8) |
-        (uint32_t)b->d[byte + 3];
-    if (n == 32 && bit)
-        return (v << bit) | (uint32_t)(b->d[byte + 4] >> (8 - bit));
-    v <<= bit;
+    memcpy(&v, p, sizeof v);
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    v = __builtin_bswap32(v);
+#elif __BYTE_ORDER__ != __ORDER_BIG_ENDIAN__
+#error unsupported byte order
+#endif
+    return v;
+#else
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+#endif
+}
+
+static inline int clz32(uint32_t v) {
+#if defined(__GNUC__)
+    return __builtin_clz(v);
+#else
+    int n = 0;
+    while (!(v & 0x80000000u)) { v <<= 1; n++; }
+    return n;
+#endif
+}
+
+static inline uint32_t br_show32(const br_t *b) {
+    const uint8_t *p = b->d + (b->pos >> 3);
+    unsigned bit = (unsigned)(b->pos & 7);
+    return (rd_be32(p) << bit) | (uint32_t)(p[4] >> (8 - bit));
+}
+
+static inline int br_bad(const br_t *b) { return b->err || b->pos > b->nbits + 8; }
+
+static inline uint32_t br_peek(br_t *b, int n) {
+    uint32_t v;
+    if (M264_UNLIKELY((unsigned)n - 1u > 31u)) { if (n) b->err = 1; return 0; }
+    if (M264_UNLIKELY(br_bad(b))) return 0;
+    v = br_show32(b);
     return n == 32 ? v : v >> (32 - n);
 }
 
-static uint32_t br_get(br_t *b, int n) {
+static inline uint32_t br_get(br_t *b, int n) {
     uint32_t v = br_peek(b, n);
     b->pos += n;
     if (b->pos > b->nbits + 8) b->err = 1;
     return v;
 }
 
-static uint32_t br_get1(br_t *b) { return br_get(b, 1); }
+static inline uint32_t br_get1(br_t *b) {
+    uint32_t v = 0;
+    if (M264_LIKELY(!br_bad(b))) v = (b->d[b->pos >> 3] >> (7 - (b->pos & 7))) & 1;
+    b->pos++;
+    if (b->pos > b->nbits + 8) b->err = 1;
+    return v;
+}
 
-static void br_skip(br_t *b, int n) { b->pos += n; }
+static inline void br_skip(br_t *b, int n) { b->pos += n; }
 
-static uint32_t br_ue(br_t *b) {
+static uint32_t br_ue_slow(br_t *b) {
     int z = 0;
     while (!br_get1(b)) { z++; if (z > 31 || b->err) { b->err = 1; return 0; } }
     return (1u << z) - 1 + br_get(b, z);
+}
+
+static inline uint32_t br_ue(br_t *b) {
+    uint32_t v;
+    int z;
+    if (M264_UNLIKELY(br_bad(b))) return br_ue_slow(b);
+    v = br_show32(b);
+    if (M264_UNLIKELY(v < 0x10000u)) return br_ue_slow(b);
+    z = clz32(v);
+    b->pos += 2 * z + 1;
+    if (b->pos > b->nbits + 8) b->err = 1;
+    return (v >> (31 - 2 * z)) - 1;
 }
 
 static int32_t br_se(br_t *b) {
@@ -428,10 +501,10 @@ static const uint8_t zz8[64] = {
 #else
                     for (y = 0; y < 8; y++) {
                         uint8_t *p = dst + (size_t)y * st;
-                        p[0] = (uint8_t)clip1(p[0] + v); p[1] = (uint8_t)clip1(p[1] + v);
-                        p[2] = (uint8_t)clip1(p[2] + v); p[3] = (uint8_t)clip1(p[3] + v);
-                        p[4] = (uint8_t)clip1(p[4] + v); p[5] = (uint8_t)clip1(p[5] + v);
-                        p[6] = (uint8_t)clip1(p[6] + v); p[7] = (uint8_t)clip1(p[7] + v);
+                        p[0] = (uint8_t)clip_u8(p[0] + v); p[1] = (uint8_t)clip_u8(p[1] + v);
+                        p[2] = (uint8_t)clip_u8(p[2] + v); p[3] = (uint8_t)clip_u8(p[3] + v);
+                        p[4] = (uint8_t)clip_u8(p[4] + v); p[5] = (uint8_t)clip_u8(p[5] + v);
+                        p[6] = (uint8_t)clip_u8(p[6] + v); p[7] = (uint8_t)clip_u8(p[7] + v);
                     }
 #endif
                 }
@@ -503,10 +576,10 @@ static const uint8_t zz8[64] = {
                         int a0 = r[0] + r[32], a1 = -r[24] + r[40] - r[56] - (r[56] >> 1), a2 = r[0] - r[32], a3 = r[8] + r[56] - r[24] - (r[24] >> 1);
                         int a4 = (r[16] >> 1) - r[48], a5 = -r[8] + r[56] + r[40] + (r[40] >> 1), a6 = r[16] + (r[48] >> 1), a7 = r[24] + r[40] + r[8] + (r[8] >> 1);
                         int b0 = a0 + a6, b1 = a1 + (a7 >> 2), b2 = a2 + a4, b3 = a3 + (a5 >> 2), b4 = a2 - a4, b5 = (a3 >> 2) - a5, b6 = a0 - a6, b7 = a7 - (a1 >> 2);
-                        p[0] = (uint8_t)clip1(p[0] + ((b0 + b7 + 32) >> 6));      p[st] = (uint8_t)clip1(p[st] + ((b2 + b5 + 32) >> 6));
-                        p[2 * st] = (uint8_t)clip1(p[2 * st] + ((b4 + b3 + 32) >> 6)); p[3 * st] = (uint8_t)clip1(p[3 * st] + ((b6 + b1 + 32) >> 6));
-                        p[4 * st] = (uint8_t)clip1(p[4 * st] + ((b6 - b1 + 32) >> 6)); p[5 * st] = (uint8_t)clip1(p[5 * st] + ((b4 - b3 + 32) >> 6));
-                        p[6 * st] = (uint8_t)clip1(p[6 * st] + ((b2 - b5 + 32) >> 6)); p[7 * st] = (uint8_t)clip1(p[7 * st] + ((b0 - b7 + 32) >> 6));
+                        p[0] = (uint8_t)clip_u8(p[0] + ((b0 + b7 + 32) >> 6));      p[st] = (uint8_t)clip_u8(p[st] + ((b2 + b5 + 32) >> 6));
+                        p[2 * st] = (uint8_t)clip_u8(p[2 * st] + ((b4 + b3 + 32) >> 6)); p[3 * st] = (uint8_t)clip_u8(p[3 * st] + ((b6 + b1 + 32) >> 6));
+                        p[4 * st] = (uint8_t)clip_u8(p[4 * st] + ((b6 - b1 + 32) >> 6)); p[5 * st] = (uint8_t)clip_u8(p[5 * st] + ((b4 - b3 + 32) >> 6));
+                        p[6 * st] = (uint8_t)clip_u8(p[6 * st] + ((b2 - b5 + 32) >> 6)); p[7 * st] = (uint8_t)clip_u8(p[7 * st] + ((b0 - b7 + 32) >> 6));
                     }
 #endif
                 }
@@ -755,6 +828,7 @@ static void free_state(m264 *d) {
     free(d->nzy); free(d->nzm); free(d->nzc[0]); free(d->nzc[1]);
     free(d->ipm); free(d->mbslice); free(d->mbintra); free(d->mbqp); free(d->mboa); free(d->mbob); free(d->mbdbk); free(d->mbt8);
     free(d->mbskip); free(d->mbdirect); free(d->mbcbp); free(d->mbdc); free(d->mbcmode); free(d->mbi16pcm);
+    free(d->mbuni); free(d->mbqpc[0]); free(d->mbqpc[1]); d->mbuni = d->mbqpc[0] = d->mbqpc[1] = 0;
     d->nzy = 0; d->nzm = 0; d->nzc[0] = d->nzc[1] = 0; d->ipm = 0; d->mbt8 = 0;
     d->mbslice = 0; d->mbintra = 0; d->mbqp = d->mboa = d->mbob = 0; d->mbdbk = 0;
     d->mbskip = d->mbdirect = d->mbcbp = d->mbdc = d->mbcmode = d->mbi16pcm = 0;
@@ -802,6 +876,9 @@ static int activate(m264 *d, const sps_t *s) {
     d->mbdc = (uint8_t *)calloc((size_t)d->nmb, 1);
     d->mbcmode = (uint8_t *)calloc((size_t)d->nmb, 1);
     d->mbi16pcm = (uint8_t *)calloc((size_t)d->nmb, 1);
+    d->mbuni = (uint8_t *)calloc((size_t)d->nmb, 1);
+    d->mbqpc[0] = (uint8_t *)calloc((size_t)d->nmb, 1);
+    d->mbqpc[1] = (uint8_t *)calloc((size_t)d->nmb, 1);
     for (i = 0; i < d->npool; i++) {
         pic_t *p = &d->pool[i];
         p->buf = (uint8_t *)calloc((size_t)d->w * d->h * 3 / 2, 1);
@@ -818,7 +895,7 @@ static int activate(m264 *d, const sps_t *s) {
     }
     if (!d->mvd[0] || !d->mvd[1] || !d->nzy || !d->nzm || !d->nzc[0] || !d->nzc[1] || !d->ipm || !d->mbslice ||
         !d->mbintra || !d->mbqp || !d->mboa || !d->mbob || !d->mbdbk || !d->mbt8 || !d->mbskip ||
-        !d->mbdirect || !d->mbcbp || !d->mbdc || !d->mbcmode || !d->mbi16pcm) {
+        !d->mbdirect || !d->mbcbp || !d->mbdc || !d->mbcmode || !d->mbi16pcm || !d->mbuni || !d->mbqpc[0] || !d->mbqpc[1]) {
         free_state(d); return fail(d, "out of memory", M264_ERROR);
     }
     return M264_NONE;
@@ -1164,7 +1241,16 @@ static void mark_refs(m264 *d, const sl_t *s) {
                     return -1;
                 }
 
-                static int cavlc_block(m264 *d, br_t *b, int nC, int maxn, int *lev_out, uint8_t *pos_out) {
+                static int cavlc_block_local(m264 *d, br_t *b, int nC, int maxn, int *lev_out, uint8_t *pos_out);
+
+static int cavlc_block(m264 *d, br_t *b, int nC, int maxn, int *lev_out, uint8_t *pos_out) {
+    br_t lb = *b;
+    int r = cavlc_block_local(d, &lb, nC, maxn, lev_out, pos_out);
+    *b = lb;
+    return r;
+}
+
+M264_AINLINE int cavlc_block_local(m264 *d, br_t *b, int nC, int maxn, int *lev_out, uint8_t *pos_out) {
                     int idx, tc, t1, i, sl, tz = 0, zl, pos;
                     uint32_t v = br_peek(b, 16);
                     if (nC == -1) {
@@ -1181,11 +1267,18 @@ static void mark_refs(m264 *d, const sl_t *s) {
                     tc = idx >> 2; t1 = idx & 3;
                     if (tc == 0) return 0;
                     if (tc > maxn) return -1;
-                    for (i = 0; i < t1; i++) lev_out[i] = 1 - 2 * (int)br_get1(b);
+                    if (t1) {
+                        uint32_t ones = br_get(b, t1);
+                        for (i = 0; i < t1; i++) lev_out[i] = 1 - 2 * (int)((ones >> (t1 - 1 - i)) & 1);
+                    }
                     sl = (tc > 10 && t1 < 3) ? 1 : 0;
                     for (i = t1; i < tc; i++) {
-                        int prefix = 0, code, size;
-                        while (!br_get1(b)) { if (++prefix > 25 || b->err) return -1; }
+                        int prefix, code, size;
+                        uint32_t pv = br_bad(b) ? 0 : br_show32(b);
+                        if (M264_UNLIKELY(!pv)) return -1;
+                        prefix = clz32(pv);
+                        if (prefix > 25) return -1;
+                        br_skip(b, prefix + 1);
                         code = imin(15, prefix) << sl;
                         if (sl > 0 || prefix >= 14) {
                             size = (prefix == 14 && sl == 0) ? 4 : (prefix >= 15 ? prefix - 3 : sl);
@@ -1253,8 +1346,8 @@ static void mark_refs(m264 *d, const sl_t *s) {
 #else
                     for (y = 0; y < 4; y++) {
                         uint8_t *p = dst + (size_t)y * st;
-                        p[0] = (uint8_t)clip1(p[0] + v); p[1] = (uint8_t)clip1(p[1] + v);
-                        p[2] = (uint8_t)clip1(p[2] + v); p[3] = (uint8_t)clip1(p[3] + v);
+                        p[0] = (uint8_t)clip_u8(p[0] + v); p[1] = (uint8_t)clip_u8(p[1] + v);
+                        p[2] = (uint8_t)clip_u8(p[2] + v); p[3] = (uint8_t)clip_u8(p[3] + v);
                     }
 #endif
                 }
@@ -1269,10 +1362,10 @@ static void mark_refs(m264 *d, const sl_t *s) {
                     for (i = 0; i < 4; i++) {
                         int e0 = t[i] + t[8 + i], e1 = t[i] - t[8 + i], e2 = (t[4 + i] >> 1) - t[12 + i], e3 = t[4 + i] + (t[12 + i] >> 1);
                         uint8_t *p = dst + i;
-                        p[0]      = (uint8_t)clip1(p[0]      + ((e0 + e3 + 32) >> 6));
-                        p[st]     = (uint8_t)clip1(p[st]     + ((e1 + e2 + 32) >> 6));
-                        p[2 * st] = (uint8_t)clip1(p[2 * st] + ((e1 - e2 + 32) >> 6));
-                        p[3 * st] = (uint8_t)clip1(p[3 * st] + ((e0 - e3 + 32) >> 6));
+                        p[0]      = (uint8_t)clip_u8(p[0]      + ((e0 + e3 + 32) >> 6));
+                        p[st]     = (uint8_t)clip_u8(p[st]     + ((e1 + e2 + 32) >> 6));
+                        p[2 * st] = (uint8_t)clip_u8(p[2 * st] + ((e1 - e2 + 32) >> 6));
+                        p[3 * st] = (uint8_t)clip_u8(p[3 * st] + ((e0 - e3 + 32) >> 6));
                     }
                 }
 
@@ -1430,6 +1523,136 @@ static void mark_refs(m264 *d, const sl_t *s) {
                 }
 
                 #define TS 24
+M264_AINLINE int tap6s(int a, int b, int c, int d, int e, int f) { int t = (c + d) * 4 - (b + e); return a + f + t * 5; }
+#define M264_TAP6(a, b, c, d, e, f) tap6s((a), (b), (c), (d), (e), (f))
+
+
+static void luma_h6(uint8_t *restrict dst, int ds, const uint8_t *s, int ss, int w, int h,
+                    const uint8_t *a, int as, int avg) {
+    int x, y;
+    for (y = 0; y < h; y++, dst += ds, s += ss, a += as) {
+        const uint8_t *p = s - 2;
+        int p0 = p[0], p1 = p[1], p2 = p[2], p3 = p[3], p4 = p[4];
+        for (x = 0; x < w; x += 4) {
+            int p5 = p[x + 5], p6 = p[x + 6], p7 = p[x + 7], p8 = p[x + 8];
+            int v0 = clip_u8((M264_TAP6(p0, p1, p2, p3, p4, p5) + 16) >> 5);
+            int v1 = clip_u8((M264_TAP6(p1, p2, p3, p4, p5, p6) + 16) >> 5);
+            int v2 = clip_u8((M264_TAP6(p2, p3, p4, p5, p6, p7) + 16) >> 5);
+            int v3 = clip_u8((M264_TAP6(p3, p4, p5, p6, p7, p8) + 16) >> 5);
+            if (avg) {
+                v0 = (v0 + a[x] + 1) >> 1; v1 = (v1 + a[x + 1] + 1) >> 1;
+                v2 = (v2 + a[x + 2] + 1) >> 1; v3 = (v3 + a[x + 3] + 1) >> 1;
+            }
+            dst[x] = (uint8_t)v0; dst[x + 1] = (uint8_t)v1; dst[x + 2] = (uint8_t)v2; dst[x + 3] = (uint8_t)v3;
+            p0 = p4; p1 = p5; p2 = p6; p3 = p7; p4 = p8;
+        }
+    }
+}
+
+static void luma_v6(uint8_t *restrict dst, int ds, const uint8_t *s, int ss, int w, int h,
+                    const uint8_t *a, int as, int avg) {
+    int x, y;
+    for (x = 0; x < w; x++) {
+        const uint8_t *p = s + x - 2 * ss, *q = a + x;
+        uint8_t *o = dst + x;
+        int p0 = p[0], p1 = p[ss], p2 = p[2 * ss], p3 = p[3 * ss], p4 = p[4 * ss];
+        p += 5 * ss;
+        for (y = 0; y < h; y += 4) {
+            int p5 = p[0], p6 = p[ss], p7 = p[2 * ss], p8 = p[3 * ss];
+            int v0 = clip_u8((M264_TAP6(p0, p1, p2, p3, p4, p5) + 16) >> 5);
+            int v1 = clip_u8((M264_TAP6(p1, p2, p3, p4, p5, p6) + 16) >> 5);
+            int v2 = clip_u8((M264_TAP6(p2, p3, p4, p5, p6, p7) + 16) >> 5);
+            int v3 = clip_u8((M264_TAP6(p3, p4, p5, p6, p7, p8) + 16) >> 5);
+            if (avg) {
+                v0 = (v0 + q[0] + 1) >> 1; v1 = (v1 + q[as] + 1) >> 1;
+                v2 = (v2 + q[2 * as] + 1) >> 1; v3 = (v3 + q[3 * as] + 1) >> 1;
+                q += 4 * as;
+            }
+            o[0] = (uint8_t)v0; o[ds] = (uint8_t)v1; o[2 * ds] = (uint8_t)v2; o[3 * ds] = (uint8_t)v3;
+            o += 4 * ds; p += 4 * ss;
+            p0 = p4; p1 = p5; p2 = p6; p3 = p7; p4 = p8;
+        }
+    }
+}
+
+static void luma_hv_rows(uint8_t *restrict dst, int ds, const uint8_t *s, int ss, int w, int h,
+                         int16_t *restrict t, int bsel) {
+    int x, y;
+    const uint8_t *sp = s - 2 * ss - 2;
+    for (y = 0; y < h + 5; y++, sp += ss) {
+        int16_t *o = t + y * 16;
+        int p0 = sp[0], p1 = sp[1], p2 = sp[2], p3 = sp[3], p4 = sp[4];
+        for (x = 0; x < w; x += 4) {
+            int p5 = sp[x + 5], p6 = sp[x + 6], p7 = sp[x + 7], p8 = sp[x + 8];
+            o[x] = (int16_t)M264_TAP6(p0, p1, p2, p3, p4, p5); o[x + 1] = (int16_t)M264_TAP6(p1, p2, p3, p4, p5, p6);
+            o[x + 2] = (int16_t)M264_TAP6(p2, p3, p4, p5, p6, p7); o[x + 3] = (int16_t)M264_TAP6(p3, p4, p5, p6, p7, p8);
+            p0 = p4; p1 = p5; p2 = p6; p3 = p7; p4 = p8;
+        }
+    }
+    for (x = 0; x < w; x++) {
+        const int16_t *p = t + x;
+        uint8_t *o = dst + x;
+        int p0 = p[0], p1 = p[16], p2 = p[32], p3 = p[48], p4 = p[64];
+        p += 80;
+        for (y = 0; y < h; y += 4) {
+            int p5 = p[0], p6 = p[16], p7 = p[32], p8 = p[48];
+            int v0 = clip_u8((M264_TAP6(p0, p1, p2, p3, p4, p5) + 512) >> 10);
+            int v1 = clip_u8((M264_TAP6(p1, p2, p3, p4, p5, p6) + 512) >> 10);
+            int v2 = clip_u8((M264_TAP6(p2, p3, p4, p5, p6, p7) + 512) >> 10);
+            int v3 = clip_u8((M264_TAP6(p3, p4, p5, p6, p7, p8) + 512) >> 10);
+            if (bsel == 2) {
+                v0 = (v0 + clip_u8((p2 + 16) >> 5) + 1) >> 1; v1 = (v1 + clip_u8((p3 + 16) >> 5) + 1) >> 1;
+                v2 = (v2 + clip_u8((p4 + 16) >> 5) + 1) >> 1; v3 = (v3 + clip_u8((p5 + 16) >> 5) + 1) >> 1;
+            } else if (bsel == 3) {
+                v0 = (v0 + clip_u8((p3 + 16) >> 5) + 1) >> 1; v1 = (v1 + clip_u8((p4 + 16) >> 5) + 1) >> 1;
+                v2 = (v2 + clip_u8((p5 + 16) >> 5) + 1) >> 1; v3 = (v3 + clip_u8((p6 + 16) >> 5) + 1) >> 1;
+            }
+            o[0] = (uint8_t)v0; o[ds] = (uint8_t)v1; o[2 * ds] = (uint8_t)v2; o[3 * ds] = (uint8_t)v3;
+            o += 4 * ds; p += 64;
+            p0 = p4; p1 = p5; p2 = p6; p3 = p7; p4 = p8;
+        }
+    }
+}
+
+static void luma_hv_cols(uint8_t *restrict dst, int ds, const uint8_t *s, int ss, int w, int h,
+                         int16_t *restrict t, int hsel) {
+    int x, y, n = w + 5;
+    for (x = 0; x < n; x++) {
+        const uint8_t *p = s + x - 2 - 2 * ss;
+        int16_t *o = t + x;
+        int p0 = p[0], p1 = p[ss], p2 = p[2 * ss], p3 = p[3 * ss], p4 = p[4 * ss];
+        p += 5 * ss;
+        for (y = 0; y < h; y += 4) {
+            int p5 = p[0], p6 = p[ss], p7 = p[2 * ss], p8 = p[3 * ss];
+            o[0] = (int16_t)M264_TAP6(p0, p1, p2, p3, p4, p5); o[24] = (int16_t)M264_TAP6(p1, p2, p3, p4, p5, p6);
+            o[48] = (int16_t)M264_TAP6(p2, p3, p4, p5, p6, p7); o[72] = (int16_t)M264_TAP6(p3, p4, p5, p6, p7, p8);
+            o += 96; p += 4 * ss;
+            p0 = p4; p1 = p5; p2 = p6; p3 = p7; p4 = p8;
+        }
+    }
+    for (y = 0; y < h; y++, dst += ds) {
+        const int16_t *p = t + y * 24;
+        int p0 = p[0], p1 = p[1], p2 = p[2], p3 = p[3], p4 = p[4];
+        for (x = 0; x < w; x += 4) {
+            int p5 = p[x + 5], p6 = p[x + 6], p7 = p[x + 7], p8 = p[x + 8];
+            int v0 = clip_u8((M264_TAP6(p0, p1, p2, p3, p4, p5) + 512) >> 10);
+            int v1 = clip_u8((M264_TAP6(p1, p2, p3, p4, p5, p6) + 512) >> 10);
+            int v2 = clip_u8((M264_TAP6(p2, p3, p4, p5, p6, p7) + 512) >> 10);
+            int v3 = clip_u8((M264_TAP6(p3, p4, p5, p6, p7, p8) + 512) >> 10);
+            if (hsel == 2) {
+                v0 = (v0 + clip_u8((p2 + 16) >> 5) + 1) >> 1; v1 = (v1 + clip_u8((p3 + 16) >> 5) + 1) >> 1;
+                v2 = (v2 + clip_u8((p4 + 16) >> 5) + 1) >> 1; v3 = (v3 + clip_u8((p5 + 16) >> 5) + 1) >> 1;
+            } else {
+                v0 = (v0 + clip_u8((p3 + 16) >> 5) + 1) >> 1; v1 = (v1 + clip_u8((p4 + 16) >> 5) + 1) >> 1;
+                v2 = (v2 + clip_u8((p5 + 16) >> 5) + 1) >> 1; v3 = (v3 + clip_u8((p6 + 16) >> 5) + 1) >> 1;
+            }
+            dst[x] = (uint8_t)v0; dst[x + 1] = (uint8_t)v1; dst[x + 2] = (uint8_t)v2; dst[x + 3] = (uint8_t)v3;
+            p0 = p4; p1 = p5; p2 = p6; p3 = p7; p4 = p8;
+        }
+    }
+}
+
+#if defined(__SSE2__)
                 static int tap6(int a, int b, int c, int d, int e, int f) {
                     return (a + f) - 5 * (b + e) + 20 * (c + d);
                 }
@@ -1438,12 +1661,7 @@ static void mark_refs(m264 *d, const sl_t *s) {
                 static int vh1(const uint8_t *s, int stride, int x, int y) { return tap6(G(x,y-2), G(x,y-1), G(x,y), G(x,y+1), G(x,y+2), G(x,y+3)); }
                 static int bpx(const uint8_t *s, int stride, int x, int y) { return clip1((hb1(s, stride, x, y) + 16) >> 5); }
                 static int hpx(const uint8_t *s, int stride, int x, int y) { return clip1((vh1(s, stride, x, y) + 16) >> 5); }
-                static int jpx_cached(const int16_t *hor, int x, int y) {
-                    const int16_t *r = hor + y * TS + x;
-                    return clip1((tap6(r[0], r[TS], r[2 * TS], r[3 * TS], r[4 * TS], r[5 * TS]) + 512) >> 10);
-                }
 
-#if defined(__SSE2__)
                 static __m128i mc_load4(const uint8_t *p) {
                     uint32_t v;
                     memcpy(&v, p, sizeof v);
@@ -1453,12 +1671,6 @@ static void mark_refs(m264 *d, const sl_t *s) {
                 static __m128i mc_load8(const uint8_t *p) {
                     uint64_t v;
                     memcpy(&v, p, sizeof v);
-                    return _mm_cvtsi64_si128((long long)v);
-                }
-
-                static __m128i mc_load5(const uint8_t *p) {
-                    uint64_t v = 0;
-                    memcpy(&v, p, 5);
                     return _mm_cvtsi64_si128((long long)v);
                 }
 
@@ -1509,7 +1721,7 @@ static void mark_refs(m264 *d, const sl_t *s) {
                 }
 
                 static __m128i mc_filter6_8(const uint8_t *p) {
-                    const __m128i v = _mm_unpacklo_epi64(mc_load8(p), mc_load5(p + 8));
+                    const __m128i v = _mm_loadu_si128((const __m128i *)p);
                     return mc_filter6_loaded8(v, _mm_srli_si128(v, 1), _mm_srli_si128(v, 2),
                                               _mm_srli_si128(v, 3), _mm_srli_si128(v, 4),
                                               _mm_srli_si128(v, 5));
@@ -1585,7 +1797,7 @@ static void mark_refs(m264 *d, const sl_t *s) {
                         const uint8_t *p = s + (ptrdiff_t)y * stride;
                         int16_t *r = o + (y + 2) * TS;
                         for (x = 0; x + 8 <= w; x += 8) {
-                            const __m128i v = _mm_unpacklo_epi64(mc_load8(p + x - 2), mc_load5(p + x + 6));
+                            const __m128i v = _mm_loadu_si128((const __m128i *)(p + x - 2));
                             _mm_storeu_si128((__m128i *)(r + x),
                                 mc_tap6_raw(v, _mm_srli_si128(v, 1), _mm_srli_si128(v, 2), _mm_srli_si128(v, 3),
                                             _mm_srli_si128(v, 4), _mm_srli_si128(v, 5)));
@@ -1624,14 +1836,12 @@ static void mark_refs(m264 *d, const sl_t *s) {
                     int fx = mvx & 3, fy = mvy & 3, x0 = px + (mvx >> 2) - 2, y0 = py + (mvy >> 2) - 2, x, y;
                     int mode = fx + 4 * fy, need_j = mode == 6 || mode == 9 || mode == 10 || mode == 11 || mode == 14;
                     uint8_t tmp[TS * TS];
-                    int16_t hor[TS * TS];
                     const uint8_t *s;
                     int stride;
                     if (fx == 0 && fy == 0) {
                         x0 += 2; y0 += 2;
                         if (x0 >= 0 && y0 >= 0 && x0 + w <= W && y0 + h <= H) {
-                            for (y = 0; y < h; y++)
-                                memcpy(dst + (size_t)y * dst_st, rp->p[0] + (size_t)(y0 + y) * W + x0, (size_t)w);
+                            copy_block(dst, dst_st, rp->p[0] + (size_t)y0 * W + x0, W, w, h);
                         } else {
                             for (y = 0; y < h; y++) {
                                 int sy = y0 + y;
@@ -1796,46 +2006,74 @@ static void mark_refs(m264 *d, const sl_t *s) {
                         return;
                     }
 #endif
-#define RUN_MODE(expr) do { \
-    for (y = 0; y < h; y++) for (x = 0; x < w; x++) \
-        dst[y * dst_st + x] = (uint8_t)(expr); \
-} while (0)
-                    if (need_j) {
-                        /* Six-tap sums of byte samples fit in signed 16 bits. */
-                        for (y = -2; y < h + 3; y++) for (x = 0; x < w; x++)
-                            hor[(y + 2) * TS + x] = (int16_t)hb1(s, stride, x, y);
+                    (void)need_j;
+                    {
+                        M264_ALIGN(16) uint8_t tb[16 * 16];
+                        M264_ALIGN(16) int16_t t16[21 * 21];
                         switch (mode) {
-                            case 6: RUN_MODE((clip1((hor[(y+2)*TS+x] + 16) >> 5) + jpx_cached(hor,x,y) + 1) >> 1); break;
-                            case 9: RUN_MODE((hpx(s,stride,x,y) + jpx_cached(hor,x,y) + 1) >> 1); break;
-                            case 10: RUN_MODE(jpx_cached(hor,x,y)); break;
-                            case 11: RUN_MODE((jpx_cached(hor,x,y) + hpx(s,stride,x+1,y) + 1) >> 1); break;
-                            case 14: RUN_MODE((jpx_cached(hor,x,y) + clip1((hor[(y+3)*TS+x] + 16) >> 5) + 1) >> 1); break;
+                            case 1: luma_h6(dst, dst_st, s, stride, w, h, s, stride, 1); break;
+                            case 2: luma_h6(dst, dst_st, s, stride, w, h, s, stride, 0); break;
+                            case 3: luma_h6(dst, dst_st, s, stride, w, h, s + 1, stride, 1); break;
+                            case 4: luma_v6(dst, dst_st, s, stride, w, h, s, stride, 1); break;
+                            case 8: luma_v6(dst, dst_st, s, stride, w, h, s, stride, 0); break;
+                            case 12: luma_v6(dst, dst_st, s, stride, w, h, s + stride, stride, 1); break;
+                            case 5: case 7: case 13: case 15:
+                                luma_h6(tb, 16, s + (mode >= 13 ? stride : 0), stride, w, h, s, stride, 0);
+                                luma_v6(dst, dst_st, s + (mode == 7 || mode == 15), stride, w, h, tb, 16, 1);
+                                break;
+                            case 6: case 10: case 14:
+                                luma_hv_rows(dst, dst_st, s, stride, w, h, t16, mode == 6 ? 2 : mode == 14 ? 3 : 0);
+                                break;
+                            default:
+                                luma_hv_cols(dst, dst_st, s, stride, w, h, t16, mode == 9 ? 2 : 3);
+                                break;
                         }
-                        return;
                     }
-                    switch (mode) {
-                        case 0: RUN_MODE(G(x,y)); break;
-                        case 1: RUN_MODE((G(x,y) + bpx(s,stride,x,y) + 1) >> 1); break;
-                        case 2: RUN_MODE(bpx(s,stride,x,y)); break;
-                        case 3: RUN_MODE((bpx(s,stride,x,y) + G(x+1,y) + 1) >> 1); break;
-                        case 4: RUN_MODE((G(x,y) + hpx(s,stride,x,y) + 1) >> 1); break;
-                        case 5: RUN_MODE((bpx(s,stride,x,y) + hpx(s,stride,x,y) + 1) >> 1); break;
-                        case 7: RUN_MODE((bpx(s,stride,x,y) + hpx(s,stride,x+1,y) + 1) >> 1); break;
-                        case 8: RUN_MODE(hpx(s,stride,x,y)); break;
-                        case 12: RUN_MODE((hpx(s,stride,x,y) + G(x,y+1) + 1) >> 1); break;
-                        case 13: RUN_MODE((hpx(s,stride,x,y) + bpx(s,stride,x,y+1) + 1) >> 1); break;
-                        case 15: RUN_MODE((hpx(s,stride,x+1,y) + bpx(s,stride,x,y+1) + 1) >> 1); break;
-                    }
-#undef RUN_MODE
                 }
                 #undef G
+
+M264_AINLINE void chroma_bilinear_w(uint8_t *restrict dst, int ds, const uint8_t *s, int ss, const int w, int h, int fx, int fy) {
+    int x, y;
+    if (!fy) {
+        for (y = 0; y < h; y++, dst += ds, s += ss) {
+            int a = s[0];
+            for (x = 0; x < w; x++) { int b = s[x + 1]; dst[x] = (uint8_t)((8 * a + fx * (b - a) + 4) >> 3); a = b; }
+        }
+    } else if (!fx) {
+        int prev[8];
+        for (x = 0; x < w; x++) prev[x] = s[x];
+        for (y = 0; y < h; y++, dst += ds) {
+            s += ss;
+            for (x = 0; x < w; x++) { int c = s[x]; dst[x] = (uint8_t)((8 * prev[x] + fy * (c - prev[x]) + 4) >> 3); prev[x] = c; }
+        }
+    } else {
+        int hp[8], a;
+        a = s[0];
+        for (x = 0; x < w; x++) { int b = s[x + 1]; hp[x] = 8 * a + fx * (b - a); a = b; }
+        for (y = 0; y < h; y++, dst += ds) {
+            s += ss; a = s[0];
+            for (x = 0; x < w; x++) {
+                int b = s[x + 1], hc = 8 * a + fx * (b - a);
+                dst[x] = (uint8_t)((8 * hp[x] + fy * (hc - hp[x]) + 32) >> 6);
+                hp[x] = hc; a = b;
+            }
+        }
+    }
+}
+
+M264_NOINLINE static void chroma_bilinear(uint8_t *restrict dst, int ds, const uint8_t *s, int ss, int w, int h, int fx, int fy) {
+    switch (w) {
+    case 8: chroma_bilinear_w(dst, ds, s, ss, 8, h, fx, fy); break;
+    case 4: chroma_bilinear_w(dst, ds, s, ss, 4, h, fx, fy); break;
+    default: chroma_bilinear_w(dst, ds, s, ss, 2, h, fx, fy); break;
+    }
+}
 
                 static void mc_chroma(const uint8_t *rp, int W, int H, int px, int py, int mvx, int mvy, int w, int h, uint8_t *dst, int dst_st) {
                     int fx = mvx & 7, fy = mvy & 7, x0 = px + (mvx >> 3), y0 = py + (mvy >> 3), x, y;
                     if (fx == 0 && fy == 0) {
                         if (x0 >= 0 && y0 >= 0 && x0 + w <= W && y0 + h <= H) {
-                            for (y = 0; y < h; y++)
-                                memcpy(dst + (size_t)y * dst_st, rp + (size_t)(y0 + y) * W + x0, (size_t)w);
+                            copy_block(dst, dst_st, rp + (size_t)y0 * W + x0, W, w, h);
                             return;
                         }
                         for (y = 0; y < h; y++) {
@@ -1852,57 +2090,49 @@ static void mark_refs(m264 *d, const sl_t *s) {
                         }
                         return;
                     }
+                    {
+                        M264_ALIGN(16) uint8_t tmp[16 * 9];
+                        const uint8_t *s;
+                        int ss;
+                        if (x0 >= 0 && x0 + w < W && y0 >= 0 && y0 + h < H) {
+                            s = rp + (size_t)y0 * W + x0; ss = W;
+                        } else {
+                            memset(tmp, 0, sizeof tmp);
+                            for (y = 0; y <= h; y++) {
+                                int sy = y0 + y;
+                                const uint8_t *row;
+                                if (sy < 0) sy = 0; else if (sy >= H) sy = H - 1;
+                                row = rp + (size_t)sy * W;
+                                for (x = 0; x <= w; x++) {
+                                    int sx = x0 + x;
+                                    if (sx < 0) sx = 0; else if (sx >= W) sx = W - 1;
+                                    tmp[y * 16 + x] = row[sx];
+                                }
+                            }
+                            s = tmp; ss = 16;
+                        }
 #if defined(__SSE2__)
-                    if (w >= 4 && x0 >= 0 && x0 + w < W && y0 >= 0 && y0 + h < H) {
-                        const __m128i zero = _mm_setzero_si128(), rnd = _mm_set1_epi16(32);
-                        const __m128i cA = _mm_set1_epi16((short)((8 - fx) * (8 - fy))), cB = _mm_set1_epi16((short)(fx * (8 - fy)));
-                        const __m128i cC = _mm_set1_epi16((short)((8 - fx) * fy)), cD = _mm_set1_epi16((short)(fx * fy));
-                        for (y = 0; y < h; y++) {
-                            const uint8_t *r0 = rp + (size_t)(y0 + y) * W + x0, *r1 = r0 + W;
-                            uint8_t *out = dst + (size_t)y * dst_st;
-                            for (x = 0; x < w; x += (w >= 8 ? 8 : 4)) {
-                                __m128i A, B, C, D, v;
-                                if (w >= 8) { A = mc_load8(r0 + x); B = mc_load8(r0 + x + 1); C = mc_load8(r1 + x); D = mc_load8(r1 + x + 1); }
-                                else { A = mc_load4(r0 + x); B = mc_load4(r0 + x + 1); C = mc_load4(r1 + x); D = mc_load4(r1 + x + 1); }
-                                v = _mm_add_epi16(_mm_mullo_epi16(_mm_unpacklo_epi8(A, zero), cA), _mm_mullo_epi16(_mm_unpacklo_epi8(B, zero), cB));
-                                v = _mm_add_epi16(v, _mm_add_epi16(_mm_mullo_epi16(_mm_unpacklo_epi8(C, zero), cC), _mm_mullo_epi16(_mm_unpacklo_epi8(D, zero), cD)));
-                                v = _mm_packus_epi16(_mm_srli_epi16(_mm_add_epi16(v, rnd), 6), zero);
-                                if (w >= 8) mc_store8(out + x, v); else mc_store4(out + x, v);
+                        if (w >= 4) {
+                            const __m128i zero = _mm_setzero_si128(), rnd = _mm_set1_epi16(32);
+                            const __m128i cA = _mm_set1_epi16((short)((8 - fx) * (8 - fy))), cB = _mm_set1_epi16((short)(fx * (8 - fy)));
+                            const __m128i cC = _mm_set1_epi16((short)((8 - fx) * fy)), cD = _mm_set1_epi16((short)(fx * fy));
+                            for (y = 0; y < h; y++) {
+                                const uint8_t *r0 = s + (size_t)y * ss, *r1 = r0 + ss;
+                                uint8_t *out = dst + (size_t)y * dst_st;
+                                for (x = 0; x < w; x += (w >= 8 ? 8 : 4)) {
+                                    __m128i A, B, C, D, v;
+                                    if (w >= 8) { A = mc_load8(r0 + x); B = mc_load8(r0 + x + 1); C = mc_load8(r1 + x); D = mc_load8(r1 + x + 1); }
+                                    else { A = mc_load4(r0 + x); B = mc_load4(r0 + x + 1); C = mc_load4(r1 + x); D = mc_load4(r1 + x + 1); }
+                                    v = _mm_add_epi16(_mm_mullo_epi16(_mm_unpacklo_epi8(A, zero), cA), _mm_mullo_epi16(_mm_unpacklo_epi8(B, zero), cB));
+                                    v = _mm_add_epi16(v, _mm_add_epi16(_mm_mullo_epi16(_mm_unpacklo_epi8(C, zero), cC), _mm_mullo_epi16(_mm_unpacklo_epi8(D, zero), cD)));
+                                    v = _mm_packus_epi16(_mm_srli_epi16(_mm_add_epi16(v, rnd), 6), zero);
+                                    if (w >= 8) mc_store8(out + x, v); else mc_store4(out + x, v);
+                                }
                             }
+                            return;
                         }
-                        return;
-                    }
 #endif
-                    if (x0 >= 0 && x0 + w < W && y0 >= 0 && y0 + h < H) {
-                        for (y = 0; y < h; y++) {
-                            const uint8_t *r0 = rp + (size_t)(y0 + y) * W, *r1 = r0 + W;
-                            if (fx == 0) for (x = 0; x < w; x++) {
-                                int xa = x0 + x;
-                                dst[y * dst_st + x] = (uint8_t)(((8 - fy) * r0[xa] + fy * r1[xa] + 4) >> 3);
-                            } else if (fy == 0) for (x = 0; x < w; x++) {
-                                int xa = x0 + x, xb = xa + 1;
-                                dst[y * dst_st + x] = (uint8_t)(((8 - fx) * r0[xa] + fx * r0[xb] + 4) >> 3);
-                            } else for (x = 0; x < w; x++) {
-                                int xa = x0 + x, xb = xa + 1;
-                                dst[y * dst_st + x] = (uint8_t)(((8 - fx) * (8 - fy) * r0[xa] + fx * (8 - fy) * r0[xb] +
-                                (8 - fx) * fy * r1[xa] + fx * fy * r1[xb] + 32) >> 6);
-                            }
-                        }
-                        return;
-                    }
-                    for (y = 0; y < h; y++) {
-                        int y0c = y0 + y, y1c = y0 + y + 1;
-                        const uint8_t *r0, *r1;
-                        if (y0c < 0) y0c = 0; else if (y0c >= H) y0c = H - 1;
-                        if (y1c < 0) y1c = 0; else if (y1c >= H) y1c = H - 1;
-                        r0 = rp + (size_t)y0c * W; r1 = rp + (size_t)y1c * W;
-                        for (x = 0; x < w; x++) {
-                            int xa = x0 + x, xb = x0 + x + 1;
-                            if (xa < 0) xa = 0; else if (xa >= W) xa = W - 1;
-                            if (xb < 0) xb = 0; else if (xb >= W) xb = W - 1;
-                            dst[y * dst_st + x] = (uint8_t)(((8 - fx) * (8 - fy) * r0[xa] + fx * (8 - fy) * r0[xb] +
-                            (8 - fx) * fy * r1[xa] + fx * fy * r1[xb] + 32) >> 6);
-                        }
+                        chroma_bilinear(dst, dst_st, s, ss, w, h, fx, fy);
                     }
                 }
 
@@ -1941,19 +2171,25 @@ static void mv_pred(const m264 *d, int l, int mbx, int mby, int x, int y, int w,
 }
 
 static void fill_grid(m264 *d, int l, int mbx, int mby, int x, int y, int w, int h, int ref, int32_t refid, int mx, int my) {
+    const int w4 = d->w4, k = (mby * 4 + y) * w4 + mbx * 4 + x;
+    int8_t *rp = d->ref[l] + k;
+    int32_t *ip = d->refid[l] + k;
+    int16_t *mp = d->mv[l] + 2 * k;
+    int16_t pair[2];
+    uint32_t mv;
     int i, j;
-    for (j = 0; j < h; j++) for (i = 0; i < w; i++) {
-        int k = (mby * 4 + y + j) * d->w4 + mbx * 4 + x + i;
-        d->ref[l][k] = (int8_t)ref; d->refid[l][k] = refid; d->mv[l][k * 2] = (int16_t)mx; d->mv[l][k * 2 + 1] = (int16_t)my;
-    }
+    pair[0] = (int16_t)mx; pair[1] = (int16_t)my;
+    memcpy(&mv, pair, sizeof mv);
+    for (j = 0; j < h; j++, rp += w4, ip += w4, mp += 2 * w4)
+        for (i = 0; i < w; i++) { rp[i] = (int8_t)ref; ip[i] = refid; memcpy(mp + 2 * i, &mv, sizeof mv); }
 }
 
 static void fill_mvd(m264 *d, int l, int mbx, int mby, int x, int y, int w, int h, int ax, int ay) {
+    const int w4 = d->w4;
+    uint8_t *mp = d->mvd[l] + 2 * ((mby * 4 + y) * w4 + mbx * 4 + x);
     int i, j;
-    for (j = 0; j < h; j++) for (i = 0; i < w; i++) {
-        int k = (mby * 4 + y + j) * d->w4 + mbx * 4 + x + i;
-        d->mvd[l][k * 2] = (uint8_t)ax; d->mvd[l][k * 2 + 1] = (uint8_t)ay;
-    }
+    for (j = 0; j < h; j++, mp += 2 * w4)
+        for (i = 0; i < w; i++) { mp[2 * i] = (uint8_t)ax; mp[2 * i + 1] = (uint8_t)ay; }
 }
 
 static void clear_mvd(m264 *d, int mbx, int mby) {
@@ -2000,11 +2236,38 @@ static void bipred_avg(uint8_t *dst, int ds, const uint8_t *a, const uint8_t *b,
     }
 }
 
+static void weighted_pred(uint8_t *dst, int ds, const uint8_t *a, int as, const uint8_t *b, int bs,
+                          int sw, int sh, int wa, int wb, int rnd, int shift) {
+    int x, y;
+#if defined(__SSE2__)
+    if (sw >= 4) {
+        const __m128i z = _mm_setzero_si128(), wv = _mm_set1_epi32((int)(((uint32_t)(uint16_t)wb << 16) | (uint16_t)wa));
+        const __m128i rv = _mm_set1_epi32(rnd), sv = _mm_cvtsi32_si128(shift);
+        for (y = 0; y < sh; y++, dst += ds, a += as, b += bs) {
+            for (x = 0; x < sw; x += 8) {
+                __m128i va = sw >= 8 ? mc_load8(a + x) : mc_load4(a + x), vb = sw >= 8 ? mc_load8(b + x) : mc_load4(b + x);
+                __m128i pa = _mm_unpacklo_epi8(va, z), pb = _mm_unpacklo_epi8(vb, z);
+                __m128i lo = _mm_sra_epi32(_mm_add_epi32(_mm_madd_epi16(_mm_unpacklo_epi16(pa, pb), wv), rv), sv);
+                __m128i hi = _mm_sra_epi32(_mm_add_epi32(_mm_madd_epi16(_mm_unpackhi_epi16(pa, pb), wv), rv), sv);
+                __m128i v = _mm_packus_epi16(_mm_packs_epi32(lo, hi), z);
+                if (sw >= 8) mc_store8(dst + x, v); else mc_store4(dst + x, v);
+            }
+        }
+        return;
+    }
+#endif
+    for (y = 0; y < sh; y++, dst += ds, a += as, b += bs)
+        for (x = 0; x < sw; x++) {
+            int v = (a[x] * wa + b[x] * wb + rnd) >> shift;
+            dst[x] = (uint8_t)((unsigned)v > 255 ? (~v >> 31) & 255 : v);
+        }
+}
+
 static void mc_block(m264 *d, int mbx, int mby, int x, int y, int w, int h) {
     sl_t *s = &d->sl;
     int k = (mby * 4 + y) * d->w4 + mbx * 4 + x;
     int r0 = d->ref[0][k], r1 = d->ref[1][k];
-    int px = mbx * 16 + x * 4, py = mby * 16 + y * 4, bw = w * 4, bh = h * 4, pl, xx, yy;
+    int px = mbx * 16 + x * 4, py = mby * 16 + y * 4, bw = w * 4, bh = h * 4, pl;
     int wmode = s->type == SL_P ? (s->pps->weighted ? 1 : 0) : s->pps->bipred;
     uint8_t *dst[3]; int dstr[3];
     dst[0] = d->cur->p[0] + (size_t)py * d->w + px;
@@ -2012,24 +2275,28 @@ static void mc_block(m264 *d, int mbx, int mby, int x, int y, int w, int h) {
     dst[2] = d->cur->p[2] + (size_t)(py / 2) * d->cw + px / 2;
     dstr[0] = d->w; dstr[1] = dstr[2] = d->cw;
     if (r0 >= 0 && r1 >= 0) {
-        uint8_t t0[3][256], t1[3][256];
+        M264_ALIGN(16) uint8_t t0[3][256];
+        M264_ALIGN(16) uint8_t t1[3][256];
         int w0 = 32, w1 = 32;
         mc_one(d, s->list[0][r0], px, py, d->mv[0][k * 2], d->mv[0][k * 2 + 1], bw, bh, t0[0], 16, t0[1], t0[2], 16);
         mc_one(d, s->list[1][r1], px, py, d->mv[1][k * 2], d->mv[1][k * 2 + 1], bw, bh, t1[0], 16, t1[1], t1[2], 16);
-        if (wmode == 2) implicit_weights(d, r0, r1, &w0, &w1);
+        if (wmode == 2) { implicit_weights(d, r0, r1, &w0, &w1); if (w0 == 32 && w1 == 32) wmode = 0; }
         for (pl = 0; pl < 3; pl++) {
             int sw = pl ? bw / 2 : bw, sh = pl ? bh / 2 : bh;
-            if (wmode == 0) { bipred_avg(dst[pl], dstr[pl], t0[pl], t1[pl], sw, sh); continue; }
             if (wmode == 1) {
                 int lwd = pl ? s->chroma_denom : s->luma_denom;
                 int wa = s->weight[0][r0][pl], wb = s->weight[1][r1][pl];
-                int rnd = 1 << lwd, off = (s->offset[0][r0][pl] + s->offset[1][r1][pl] + 1) >> 1;
-                for (yy = 0; yy < sh; yy++) for (xx = 0; xx < sw; xx++)
-                    dst[pl][yy * dstr[pl] + xx] = (uint8_t)clip1((((t0[pl][yy * 16 + xx] * wa + t1[pl][yy * 16 + xx] * wb + rnd) >> (lwd + 1))) + off);
-            } else {
-                for (yy = 0; yy < sh; yy++) for (xx = 0; xx < sw; xx++)
-                    dst[pl][yy * dstr[pl] + xx] = (uint8_t)clip1((t0[pl][yy * 16 + xx] * w0 + t1[pl][yy * 16 + xx] * w1 + 32) >> 6);
+                int off = (s->offset[0][r0][pl] + s->offset[1][r1][pl] + 1) >> 1;
+                if (wa != 1 << lwd || wb != 1 << lwd || off) {
+                    weighted_pred(dst[pl], dstr[pl], t0[pl], 16, t1[pl], 16, sw, sh, wa, wb,
+                                  (1 << lwd) + off * (1 << (lwd + 1)), lwd + 1);
+                    continue;
+                }
+            } else if (wmode == 2) {
+                weighted_pred(dst[pl], dstr[pl], t0[pl], 16, t1[pl], 16, sw, sh, w0, w1, 32, 6);
+                continue;
             }
+            bipred_avg(dst[pl], dstr[pl], t0[pl], t1[pl], sw, sh);
         }
     } else if (r0 >= 0 || r1 >= 0) {
         int l = r0 >= 0 ? 0 : 1, ri = r0 >= 0 ? r0 : r1;
@@ -2039,11 +2306,9 @@ static void mc_block(m264 *d, int mbx, int mby, int x, int y, int w, int h) {
                 int sw = pl ? bw / 2 : bw, sh = pl ? bh / 2 : bh;
                 int denom = pl ? s->chroma_denom : s->luma_denom;
                 int weight = s->weight[l][ri][pl], offset = s->offset[l][ri][pl];
-                int round = denom ? 1 << (denom - 1) : 0;
-                for (yy = 0; yy < sh; yy++) for (xx = 0; xx < sw; xx++) {
-                    uint8_t *q = &dst[pl][yy * dstr[pl] + xx];
-                    *q = (uint8_t)clip1(((*q * weight + round) >> denom) + offset);
-                }
+                if (weight == 1 << denom && !offset) continue;
+                weighted_pred(dst[pl], dstr[pl], dst[pl], dstr[pl], dst[pl], dstr[pl], sw, sh, weight, 0,
+                              (denom ? 1 << (denom - 1) : 0) + offset * (1 << denom), denom);
             }
         }
     }
@@ -2540,6 +2805,7 @@ static void common_mb_init(m264 *d, int mbx, int mby, int intra) {
     d->mbdbk[mbn] = (uint8_t)d->sl.dbk_idc;
     d->mboa[mbn] = (int8_t)d->sl.offa; d->mbob[mbn] = (int8_t)d->sl.offb;
     d->mbskip[mbn] = 0; d->mbdirect[mbn] = 0; d->mbcbp[mbn] = 0; d->mbdc[mbn] = 0; d->mbcmode[mbn] = 0; d->mbi16pcm[mbn] = 0;
+    d->mbuni[mbn] = 0;
     if (d->use_cabac) clear_mvd(d, mbx, mby);
 }
 
@@ -2547,7 +2813,7 @@ static int skip_mb(m264 *d, int mbx, int mby) {
     sl_t *s = &d->sl; int mbn = mby * d->mbw + mbx, ax = mbx * 4, ay = mby * 4;
     common_mb_init(d, mbx, mby, 0);
     d->mbskip[mbn] = 1;
-    d->mbqp[mbn] = (int8_t)d->qp; d->last_dqp = 0;
+    set_mbqp(d, mbn, d->qp); d->last_dqp = 0; d->nzm[mbn] = 0;
     set_nz_zero(d, mbx, mby); set_ipm(d, mbx, mby, 2);
     if (s->type == SL_P) {
         int px, py;
@@ -2556,10 +2822,12 @@ static int skip_mb(m264 *d, int mbx, int mby) {
         else mv_pred(d, 0, mbx, mby, 0, 0, 4, 0, 0, 0, &px, &py);
         fill_grid(d, 0, mbx, mby, 0, 0, 4, 4, 0, s->list[0][0]->serial, px, py);
         fill_noref(d, mbx, mby, 1);
+        d->mbuni[mbn] = 1;
         mc_block(d, mbx, mby, 0, 0, 4, 4);
     } else {
         d->mbdirect[mbn] = 0x1f;
         direct_pred(d, mbx, mby, 15);
+        d->mbuni[mbn] = (d->direct_same & 16) ? 1 : 0;
         mc_direct(d, mbx, mby, 15);
     }
     return M264_NONE;
@@ -2780,7 +3048,7 @@ static int decode_mb(m264 *d, br_t *b, int mbx, int mby, int mbt) {
             for (j = 0; j < 4; j++) memset(d->nzy + (size_t)(mby * 4 + j) * d->w4 + mbx * 4, 16, 4);
             for (pl = 0; pl < 2; pl++) for (j = 0; j < 2; j++) memset(d->nzc[pl] + (size_t)(mby * 2 + j) * d->mbw * 2 + mbx * 2, 16, 2);
             set_ipm(d, mbx, mby, 2);
-            d->mbqp[mbn] = 0; d->mbcbp[mbn] = 0x2f; d->mbdc[mbn] = 7; d->mbi16pcm[mbn] = 1; d->last_dqp = 0;
+            set_mbqp(d, mbn, 0); d->nzm[mbn] = 0xffff; d->mbcbp[mbn] = 0x2f; d->mbdc[mbn] = 7; d->mbi16pcm[mbn] = 1; d->last_dqp = 0;
             if (d->use_cabac && m264_cabac_restart(&d->cabac, b->pos)) return fail(d, "invalid CABAC restart after PCM", M264_ERROR);
             return M264_NONE;
         }
@@ -2908,6 +3176,7 @@ static int decode_mb(m264 *d, br_t *b, int mbx, int mby, int mbt) {
         }
         if (b->err) return fail(d, "bitstream error", M264_ERROR);
         for (i = saved_n - 1; i >= 0; i--) d->ref[saved_at[i] >> 30][saved_at[i] & 0x3fffffff] = (int8_t)saved[i];
+        d->mbuni[mbn] = (uint8_t)(shape == 0 || (shape == 4 && (d->direct_same & 16)));
         for (p = 0; p < np; p++) mc_block(d, mbx, mby, px[p], py[p], pw[p], ph[p]);
         if (dmask) mc_direct(d, mbx, mby, dmask);
         cbp = rd_cbp(d, b, mbx, mby, 0);
@@ -2924,11 +3193,12 @@ static int decode_mb(m264 *d, br_t *b, int mbx, int mby, int mbt) {
         if (dq < -26 || dq > 25) return fail(d, "bad mb_qp_delta", M264_ERROR);
         qp = (qp + dq + 52) % 52; d->qp = qp; d->last_dqp = dq;
     } else d->last_dqp = 0;
-    d->mbqp[mbn] = (int8_t)qp;
+    set_mbqp(d, mbn, qp);
     d->mbt8[mbn] = (uint8_t)t8;
 
     i = parse_residual(d, b, mbx, mby, intra, i16, t8, cbp, qp, &r);
     if (i) return i;
+    set_nzmask(d, mbx, mby);
 
     if (intra && nI4 && t8) {
         for (blk = 0; blk < 4; blk++) {
@@ -2989,42 +3259,44 @@ static int decode_mb(m264 *d, br_t *b, int mbx, int mby, int mbt) {
     return M264_NONE;
 }
 
-#if defined(__GNUC__)
-#define M264_AINLINE static inline __attribute__((always_inline))
-#else
-#define M264_AINLINE static inline
-#endif
+#define LF_LT(x, lim) ((unsigned)((x) + (lim) - 1) < (unsigned)(2 * (lim) - 1))
+#define LF_ON(p1, p0, q0, q1, alpha, beta) (LF_LT((p0) - (q0), alpha) & LF_LT((p1) - (p0), beta) & LF_LT((q1) - (q0), beta))
+
+M264_AINLINE int lf_clip(int lo, int hi, int x) { return x < lo ? lo : x > hi ? hi : x; }
 
 M264_AINLINE void lf_luma_lt4(uint8_t *q, int xs, int ys, int tc0, int alpha, int beta) {
     int i;
     for (i = 0; i < 4; i++, q += ys) {
         int p0 = q[-xs], p1 = q[-2 * xs], q0 = q[0], q1 = q[xs];
-        int p2, q2, ap, aq, tc, delta;
-        if (iabs(p0 - q0) >= alpha || iabs(p1 - p0) >= beta || iabs(q1 - q0) >= beta) continue;
-        p2 = q[-3 * xs]; q2 = q[2 * xs]; ap = iabs(p2 - p0); aq = iabs(q2 - q0);
-        tc = tc0 + (ap < beta) + (aq < beta);
-        delta = clip3(-tc, tc, (((q0 - p0) * 4) + (p1 - q1) + 4) >> 3);
-        q[-xs] = (uint8_t)clip1(p0 + delta); q[0] = (uint8_t)clip1(q0 - delta);
-        if (ap < beta) q[-2 * xs] = (uint8_t)(p1 + clip3(-tc0, tc0, (p2 + ((p0 + q0 + 1) >> 1) - (p1 * 2)) >> 1));
-        if (aq < beta) q[xs] = (uint8_t)(q1 + clip3(-tc0, tc0, (q2 + ((p0 + q0 + 1) >> 1) - (q1 * 2)) >> 1));
+        int p2, q2, ap, aq, tc, delta, avg;
+        if (!LF_ON(p1, p0, q0, q1, alpha, beta)) continue;
+        p2 = q[-3 * xs]; q2 = q[2 * xs];
+        ap = LF_LT(p2 - p0, beta); aq = LF_LT(q2 - q0, beta);
+        tc = tc0 + ap + aq;
+        delta = lf_clip(-tc, tc, (((q0 - p0) * 4) + (p1 - q1) + 4) >> 3);
+        avg = (p0 + q0 + 1) >> 1;
+        q[-xs] = (uint8_t)clip_u8(p0 + delta); q[0] = (uint8_t)clip_u8(q0 - delta);
+        if (ap) q[-2 * xs] = (uint8_t)(p1 + lf_clip(-tc0, tc0, (p2 + avg - (p1 * 2)) >> 1));
+        if (aq) q[xs] = (uint8_t)(q1 + lf_clip(-tc0, tc0, (q2 + avg - (q1 * 2)) >> 1));
     }
 }
 
 M264_AINLINE void lf_luma_eq4(uint8_t *q, int xs, int ys, int alpha, int beta) {
     int i;
+    const int salpha = (alpha >> 2) + 2;
     for (i = 0; i < 4; i++, q += ys) {
         int p0 = q[-xs], p1 = q[-2 * xs], q0 = q[0], q1 = q[xs];
         int p2, q2, small;
-        if (iabs(p0 - q0) >= alpha || iabs(p1 - p0) >= beta || iabs(q1 - q0) >= beta) continue;
+        if (!LF_ON(p1, p0, q0, q1, alpha, beta)) continue;
         p2 = q[-3 * xs]; q2 = q[2 * xs];
-        small = iabs(p0 - q0) < ((alpha >> 2) + 2);
-        if (small && iabs(p2 - p0) < beta) {
+        small = LF_LT(p0 - q0, salpha);
+        if (small && LF_LT(p2 - p0, beta)) {
             int p3 = q[-4 * xs];
             q[-xs] = (uint8_t)((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3);
             q[-2 * xs] = (uint8_t)((p2 + p1 + p0 + q0 + 2) >> 2);
             q[-3 * xs] = (uint8_t)((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3);
         } else q[-xs] = (uint8_t)((2 * p1 + p0 + q1 + 2) >> 2);
-        if (small && iabs(q2 - q0) < beta) {
+        if (small && LF_LT(q2 - q0, beta)) {
             int q3 = q[3 * xs];
             q[0] = (uint8_t)((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3);
             q[xs] = (uint8_t)((p0 + q0 + q1 + q2 + 2) >> 2);
@@ -3037,9 +3309,9 @@ M264_AINLINE void lf_chroma_lt4(uint8_t *q, int xs, int ys, int tc, int alpha, i
     int i;
     for (i = 0; i < 2; i++, q += ys) {
         int p0 = q[-xs], p1 = q[-2 * xs], q0 = q[0], q1 = q[xs], delta;
-        if (iabs(p0 - q0) >= alpha || iabs(p1 - p0) >= beta || iabs(q1 - q0) >= beta) continue;
-        delta = clip3(-tc, tc, (((q0 - p0) * 4) + (p1 - q1) + 4) >> 3);
-        q[-xs] = (uint8_t)clip1(p0 + delta); q[0] = (uint8_t)clip1(q0 - delta);
+        if (!LF_ON(p1, p0, q0, q1, alpha, beta)) continue;
+        delta = lf_clip(-tc, tc, (((q0 - p0) * 4) + (p1 - q1) + 4) >> 3);
+        q[-xs] = (uint8_t)clip_u8(p0 + delta); q[0] = (uint8_t)clip_u8(q0 - delta);
     }
 }
 
@@ -3047,7 +3319,7 @@ M264_AINLINE void lf_chroma_eq4(uint8_t *q, int xs, int ys, int alpha, int beta)
     int i;
     for (i = 0; i < 2; i++, q += ys) {
         int p0 = q[-xs], p1 = q[-2 * xs], q0 = q[0], q1 = q[xs];
-        if (iabs(p0 - q0) >= alpha || iabs(p1 - p0) >= beta || iabs(q1 - q0) >= beta) continue;
+        if (!LF_ON(p1, p0, q0, q1, alpha, beta)) continue;
         q[-xs] = (uint8_t)((2 * p1 + p0 + q1 + 2) >> 2);
         q[0] = (uint8_t)((2 * q1 + q0 + p1 + 2) >> 2);
     }
@@ -3311,11 +3583,6 @@ static int bs_motion(const m264 *d, int ip, int iq) {
     return (mvdiff(mp0, mq0) || mvdiff(mp1, mq1)) && (mvdiff(mp0, mq1) || mvdiff(mp1, mq0));
 }
 
-static int qp_chroma(const m264 *d, int qp, int pl) {
-    int qi = clip3(0, 51, qp + d->sl.pps->cqp_off[pl]);
-    return qi < 30 ? qi : qpc_tab[qi - 30];
-}
-
 static unsigned same_motion4(const m264 *d, int ip, int iq) {
 #if defined(__SSE2__)
     const __m128i z = _mm_setzero_si128();
@@ -3351,99 +3618,121 @@ static unsigned same_motion4(const m264 *d, int ip, int iq) {
 #endif
 }
 
-static void nz_masks(m264 *d) {
-    int mbx, mby, n = 0, w4 = d->w4;
-    for (mby = 0; mby < d->mbh; mby++) for (mbx = 0; mbx < d->mbw; mbx++, n++) {
-        const uint8_t *r = d->nzy + (size_t)mby * 4 * w4 + mbx * 4;
-        unsigned m = 0; int j, i;
-        if (d->mbt8[n]) {
-            for (j = 0; j < 4; j += 2) for (i = 0; i < 4; i += 2)
-                if (r[j * w4 + i] | r[j * w4 + i + 1] | r[(j + 1) * w4 + i] | r[(j + 1) * w4 + i + 1]) m |= 0x33u << (j * 4 + i);
-        } else {
-            for (j = 0; j < 4; j++, r += w4)
-                m |= (unsigned)((r[0] != 0) | ((r[1] != 0) << 1) | ((r[2] != 0) << 2) | ((r[3] != 0) << 3)) << (j * 4);
-        }
-        d->nzm[n] = (uint16_t)m;
-    }
-}
-
-static void deblock(m264 *d) {
+static void deblock_mb(m264 *d, int mbx, int mby) {
     const int mbw = d->mbw, W = d->w, CW = d->cw, w4 = d->w4;
-    int mbx, mby;
-    nz_masks(d);
-    for (mby = 0; mby < d->mbh; mby++) for (mbx = 0; mbx < mbw; mbx++) {
-        const int mbn = mby * mbw + mbx, b0 = mby * 4 * w4 + mbx * 4, t8 = d->mbt8[mbn];
-        const int idc = d->mbdbk[mbn];
-        uint8_t bs[2][4][4];
-        int dir, e, s, skipL, skipT;
-        if (idc == 1) continue;
-        skipL = mbx == 0 || (idc == 2 && d->mbslice[mbn - 1] != d->mbslice[mbn]);
-        skipT = mby == 0 || (idc == 2 && d->mbslice[mbn - mbw] != d->mbslice[mbn]);
-        if (d->mbintra[mbn]) {
-            memset(bs, 3, sizeof bs);
-            memset(bs[0][0], skipL ? 0 : 4, 4);
-            memset(bs[1][0], skipT ? 0 : 4, 4);
-        } else {
-            const unsigned nzq = d->nzm[mbn];
-            const unsigned nzL = skipL ? 0 : d->nzm[mbn - 1], nzT = skipT ? 0 : d->nzm[mbn - mbw];
-            const int intraL = !skipL && d->mbintra[mbn - 1], intraT = !skipT && d->mbintra[mbn - mbw];
-            unsigned sv[4], sh[4];
-            for (s = 0; s < 4; s++) {
-                sv[s] = (b0 + s * w4 > 0) ? same_motion4(d, b0 + s * w4 - 1, b0 + s * w4) : 0;
-                sh[s] = same_motion4(d, s ? b0 + (s - 1) * w4 : (skipT ? b0 : b0 - w4), b0 + s * w4);
+    const int mbn = mby * mbw + mbx, b0 = mby * 4 * w4 + mbx * 4, t8 = d->mbt8[mbn];
+    const int idc = d->mbdbk[mbn];
+    uint8_t bs[2][4][4];
+    int dir, e, s, skipL, skipT;
+    if (idc == 1) return;
+    skipL = mbx == 0 || (idc == 2 && d->mbslice[mbn - 1] != d->mbslice[mbn]);
+    skipT = mby == 0 || (idc == 2 && d->mbslice[mbn - mbw] != d->mbslice[mbn]);
+    if (d->mbintra[mbn]) {
+        memset(bs, 3, sizeof bs);
+        memset(bs[0][0], skipL ? 0 : 4, 4);
+        memset(bs[1][0], skipT ? 0 : 4, 4);
+    } else {
+        const unsigned nzq = d->nzm[mbn];
+        const int uni = d->mbuni[mbn];
+        unsigned sv[4], sh[4];
+        if (!uni) {
+            for (s = 1; s < 4; s++) sh[s] = same_motion4(d, b0 + (s - 1) * w4, b0 + s * w4);
+            for (s = 0; s < 4; s++) sv[s] = (b0 + s * w4 > 0) ? same_motion4(d, b0 + s * w4 - 1, b0 + s * w4) : 0;
+        }
+        for (dir = 0; dir < 2; dir++) {
+            uint8_t *o = bs[dir][0];
+            if (dir ? skipT : skipL) memset(o, 0, 4);
+            else {
+                const int nb = dir ? mbn - mbw : mbn - 1;
+                if (d->mbintra[nb]) memset(o, 4, 4);
+                else {
+                    const unsigned nzN = d->nzm[nb];
+                    for (s = 0; s < 4; s++) {
+                        if (dir == 0) o[s] = (uint8_t)((((nzq >> (s * 4)) | (nzN >> (s * 4 + 3))) & 1) ? 2 : bs_motion(d, b0 + s * w4 - 1, b0 + s * w4));
+                        else o[s] = (uint8_t)((((nzq >> s) | (nzN >> (12 + s))) & 1) ? 2 : bs_motion(d, b0 - w4 + s, b0 + s));
+                    }
+                }
             }
-            for (dir = 0; dir < 2; dir++) for (e = 0; e < 4; e++) {
-                uint8_t *o = bs[dir][e];
-                if (e == 0 ? (dir ? skipT : skipL) : (t8 && (e & 1))) { memset(o, 0, 4); continue; }
-                if (e == 0 && (dir ? intraT : intraL)) { memset(o, 4, 4); continue; }
+            for (e = 1; e < 4; e++) {
+                o = bs[dir][e];
+                if (t8 && (e & 1)) { memset(o, 0, 4); continue; }
                 for (s = 0; s < 4; s++) {
                     int iq, ip; unsigned nz;
-                    if (dir == 0) {
-                        iq = b0 + s * w4 + e; ip = iq - 1;
-                        nz = ((nzq >> (s * 4 + e)) | (e ? nzq >> (s * 4 + e - 1) : nzL >> (s * 4 + 3))) & 1;
-                    } else {
-                        iq = b0 + e * w4 + s; ip = iq - w4;
-                        nz = ((nzq >> (e * 4 + s)) | (e ? nzq >> ((e - 1) * 4 + s) : nzT >> (12 + s))) & 1;
-                    }
-                    o[s] = (uint8_t)(nz ? 2 : (dir == 0 ? (sv[s] >> e) & 1 : (sh[e] >> s) & 1) ? 0 : bs_motion(d, ip, iq));
+                    if (dir == 0) { iq = b0 + s * w4 + e; ip = iq - 1; nz = ((nzq >> (s * 4 + e)) | (nzq >> (s * 4 + e - 1))) & 1; }
+                    else { iq = b0 + e * w4 + s; ip = iq - w4; nz = ((nzq >> (e * 4 + s)) | (nzq >> ((e - 1) * 4 + s))) & 1; }
+                    if (nz) o[s] = 2;
+                    else if (uni || (dir == 0 ? (sv[s] >> e) & 1 : (sh[e] >> s) & 1)) o[s] = 0;
+                    else o[s] = (uint8_t)bs_motion(d, ip, iq);
                 }
             }
         }
-        for (dir = 0; dir < 2; dir++) for (e = 0; e < 4; e++) {
+    }
+    for (dir = 0; dir < 2; dir++) for (e = 0; e < 4; e++) {
+        const uint8_t *bsv = bs[dir][e];
+        int mp, ia, ib, qpav;
+        uint32_t any;
+        uint8_t *q;
+        if (t8 && (e & 1)) continue;
+        memcpy(&any, bsv, 4);
+        if (!any) continue;
+        mp = e ? mbn : (dir == 0 ? mbn - 1 : mbn - mbw);
+        qpav = (d->mbqp[mp] + d->mbqp[mbn] + 1) >> 1;
+        ia = clip3(0, 51, qpav + d->mboa[mbn]); ib = clip3(0, 51, qpav + d->mbob[mbn]);
+        if (!alpha_tab[ia] || !beta_tab[ib]) continue;
+        q = d->cur->p[0] + (size_t)(mby * 16 + (dir ? e * 4 : 0)) * W + mbx * 16 + (dir ? 0 : e * 4);
+        if (dir) lf_luma_h(q, W, bsv, alpha_tab[ia], beta_tab[ib], ia);
+        else lf_luma_v(q, W, bsv, alpha_tab[ia], beta_tab[ib], ia);
+    }
+    {
+        int pl;
+        for (pl = 0; pl < 2; pl++) for (dir = 0; dir < 2; dir++) for (e = 0; e < 4; e += 2) {
             const uint8_t *bsv = bs[dir][e];
             int mp, ia, ib, qpav;
             uint32_t any;
             uint8_t *q;
-            if (t8 && (e & 1)) continue;
             memcpy(&any, bsv, 4);
             if (!any) continue;
             mp = e ? mbn : (dir == 0 ? mbn - 1 : mbn - mbw);
-            qpav = (d->mbqp[mp] + d->mbqp[mbn] + 1) >> 1;
+            qpav = (d->mbqpc[pl][mp] + d->mbqpc[pl][mbn] + 1) >> 1;
             ia = clip3(0, 51, qpav + d->mboa[mbn]); ib = clip3(0, 51, qpav + d->mbob[mbn]);
             if (!alpha_tab[ia] || !beta_tab[ib]) continue;
-            q = d->cur->p[0] + (size_t)(mby * 16 + (dir ? e * 4 : 0)) * W + mbx * 16 + (dir ? 0 : e * 4);
-            if (dir) lf_luma_h(q, W, bsv, alpha_tab[ia], beta_tab[ib], ia);
-            else lf_luma_v(q, W, bsv, alpha_tab[ia], beta_tab[ib], ia);
-        }
-        {
-            int pl;
-            for (pl = 0; pl < 2; pl++) for (dir = 0; dir < 2; dir++) for (e = 0; e < 4; e += 2) {
-                const uint8_t *bsv = bs[dir][e];
-                int mp, ia, ib, qpav;
-                uint32_t any;
-                uint8_t *q;
-                memcpy(&any, bsv, 4);
-                if (!any) continue;
-                mp = e ? mbn : (dir == 0 ? mbn - 1 : mbn - mbw);
-                qpav = (qp_chroma(d, d->mbqp[mp], pl) + qp_chroma(d, d->mbqp[mbn], pl) + 1) >> 1;
-                ia = clip3(0, 51, qpav + d->mboa[mbn]); ib = clip3(0, 51, qpav + d->mbob[mbn]);
-                if (!alpha_tab[ia] || !beta_tab[ib]) continue;
-                q = d->cur->p[1 + pl] + (size_t)(mby * 8 + (dir ? e * 2 : 0)) * CW + mbx * 8 + (dir ? 0 : e * 2);
-                if (dir) lf_chroma_h(q, CW, bsv, alpha_tab[ia], beta_tab[ib], ia);
-                else lf_chroma_v(q, CW, bsv, alpha_tab[ia], beta_tab[ib], ia);
-            }
+            q = d->cur->p[1 + pl] + (size_t)(mby * 8 + (dir ? e * 2 : 0)) * CW + mbx * 8 + (dir ? 0 : e * 2);
+            if (dir) lf_chroma_h(q, CW, bsv, alpha_tab[ia], beta_tab[ib], ia);
+            else lf_chroma_v(q, CW, bsv, alpha_tab[ia], beta_tab[ib], ia);
         }
     }
+}
+
+static void deblock_rows(m264 *d, int end) {
+    for (; d->dbk_next < end; d->dbk_next++) {
+        int mbx;
+        for (mbx = 0; mbx < d->mbw; mbx++) deblock_mb(d, mbx, d->dbk_next);
+    }
+    d->dbk_at = (d->dbk_next + 2) * d->mbw;
+}
+
+static void deblock_progress(m264 *d, int done) {
+    if (done >= d->dbk_at && !(d->flags & M264_FLAG_SKIP_LOOP_FILTER)) deblock_rows(d, done / d->mbw - 1);
+}
+
+static void set_nzmask(m264 *d, int mbx, int mby) {
+    const int w4 = d->w4, n = mby * d->mbw + mbx;
+    const uint8_t *r = d->nzy + (size_t)mby * 4 * w4 + mbx * 4;
+    unsigned m = 0; int j, i;
+    if (d->mbt8[n]) {
+        for (j = 0; j < 4; j += 2) for (i = 0; i < 4; i += 2)
+            if (r[j * w4 + i] | r[j * w4 + i + 1] | r[(j + 1) * w4 + i] | r[(j + 1) * w4 + i + 1]) m |= 0x33u << (j * 4 + i);
+    } else {
+        for (j = 0; j < 4; j++, r += w4)
+            m |= (unsigned)((r[0] != 0) | ((r[1] != 0) << 1) | ((r[2] != 0) << 2) | ((r[3] != 0) << 3)) << (j * 4);
+    }
+    d->nzm[n] = (uint16_t)m;
+}
+
+static void set_mbqp(m264 *d, int mbn, int qp) {
+    d->mbqp[mbn] = (int8_t)qp;
+    d->mbqpc[0][mbn] = d->qpc_lut[0][qp];
+    d->mbqpc[1][mbn] = d->qpc_lut[1][qp];
 }
 
 static int start_picture(m264 *d, const sl_t *s) {
@@ -3468,13 +3757,14 @@ static int start_picture(m264 *d, const sl_t *s) {
     }
     for (i = 0; i < d->nmb; i++) d->mbslice[i] = -1;
     d->mbs_done = 0; d->slice_counter = 0;
+    d->dbk_next = 0; d->dbk_at = 2 * d->mbw; d->mb_prefix = 0;
     compute_poc(d, s);
     return M264_NONE;
 }
 
 static void finish_picture(m264 *d) {
     pic_t *c = d->cur; const sl_t *s = &d->sl;
-    if (!(d->flags & M264_FLAG_SKIP_LOOP_FILTER)) deblock(d);
+    if (!(d->flags & M264_FLAG_SKIP_LOOP_FILTER)) deblock_rows(d, d->mbh);
     mark_refs(d, s);
     if (s->ref_idc) {
         if (d->cur_mmco5) { d->prev_poc_msb = 0; d->prev_poc_lsb = imax(d->cur_top, 0); }
@@ -3507,23 +3797,29 @@ static int pop_frame(m264 *d, m264_frame *out) {
 }
 
 static int slice_data(m264 *d, br_t *b) {
-    sl_t *s = &d->sl; int mb = s->first_mb, total = d->nmb, r;
+    sl_t *s = &d->sl; int mb = s->first_mb, total = d->nmb, r, q, pl;
+    const int contig = mb == d->mb_prefix;
     d->qp = s->qp; d->last_dqp = 0;
     if (d->dq_stamp != d->stamp || d->dq_pps != s->pps->id) { build_dequant(d, &d->act, s->pps); d->dq_stamp = d->stamp; d->dq_pps = s->pps->id; }
+    for (pl = 0; pl < 2; pl++) for (q = 0; q < 52; q++) {
+        int qi = clip3(0, 51, q + s->pps->cqp_off[pl]);
+        d->qpc_lut[pl][q] = (uint8_t)(qi < 30 ? qi : qpc_tab[qi - 30]);
+    }
+#define MB_DONE() do { mb++; d->mbs_done++; if (contig) { d->mb_prefix = mb; if (mb >= d->dbk_at) deblock_progress(d, mb); } } while (0)
     if (!d->use_cabac) {
         while (mb < total) {
             int mbt;
             if (s->type != SL_I) {
                 uint32_t run = br_ue(b);
                 if (b->err) return fail(d, "bitstream error (skip run)", M264_ERROR);
-                while (run > 0 && mb < total) { skip_mb(d, mb % d->mbw, mb / d->mbw); mb++; d->mbs_done++; run--; }
+                while (run > 0 && mb < total) { skip_mb(d, mb % d->mbw, mb / d->mbw); MB_DONE(); run--; }
                 if (mb >= total || !more_data(b)) break;
             }
             mbt = (int)br_ue(b);
             if (b->err) return fail(d, "bitstream error (mb_type)", M264_ERROR);
             r = decode_mb(d, b, mb % d->mbw, mb / d->mbw, mbt);
             if (r) return r;
-            mb++; d->mbs_done++;
+            MB_DONE();
             if (!more_data(b)) break;
         }
     } else {
@@ -3538,13 +3834,14 @@ static int slice_data(m264 *d, br_t *b) {
             }
             if (r) return r;
             if (m264_cabac_err(&d->cabac)) return fail(d, "CABAC error", M264_ERROR);
-            mb++; d->mbs_done++;
+            MB_DONE();
             if (mb >= total) break;
             r = m264_cabac_terminate(&d->cabac);
             if (r < 0) return fail(d, "CABAC error (end_of_slice_flag)", M264_ERROR);
             if (r) break;
         }
     }
+#undef MB_DONE
     return M264_NONE;
 }
 

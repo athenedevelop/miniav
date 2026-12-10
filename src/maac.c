@@ -291,6 +291,11 @@ int maac_set_asc(maac *d, const uint8_t *asc, size_t size) {
     ot = (int)gb(&b, 5); if (ot == 31) ot = 32 + (int)gb(&b, 6);
     sr = (int)gb(&b, 4); if (sr == 15) return fail(d, "explicit sample rate unsupported", MAAC_UNSUPPORTED);
     cc = (int)gb(&b, 4);
+    if (ot == 5 || ot == 29) {
+        int ext_sr = (int)gb(&b, 4);
+        if (ext_sr == 15) gb(&b, 24);
+        ot = (int)gb(&b, 5); if (ot == 31) ot = 32 + (int)gb(&b, 6);
+    }
     if (b.err) return fail(d, "bad AudioSpecificConfig", MAAC_ERROR);
     if (ot != 2) return fail(d, "only AAC-LC supported", MAAC_UNSUPPORTED);
     return maac_set_config(d, sr, cc);
